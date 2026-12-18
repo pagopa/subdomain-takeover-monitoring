@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"subdomain/internal/pkg/logger"
+	"subdomain/internal/pkg/nsdelegation"
 	"subdomain/internal/pkg/selftest"
 	"subdomain/internal/pkg/slack"
 
@@ -33,6 +34,7 @@ const (
 	S3_RESEARCH_PATTERN                = ".s3."
 	ELASTIC_BEANSTALK_RESEARCH_PATTERN = ".elasticbeanstalk."
 	AWS_ORG                            = "aws"
+	AWS_NS_MARKER                      = "awsdns-" // Route53 nameservers are ns-<n>.awsdns-<nn>.<tld>
 )
 
 var VULNERABLE_AWS_RESOURCES []string = []string{"S3", "Elasticbeanstalk"}
@@ -74,18 +76,20 @@ func HandleRequest(ctx context.Context, event events.SQSEvent) (result string, e
 	}
 
 	var vulnerableItemsOrg []string
+	var nsFindings []nsdelegation.Finding
 	for _, record := range event.Records {
-		vulnerableItemsOrg, err = processMessage(record)
+		vulnerableItemsOrg, nsFindings, err = processMessage(ctx, record)
 		if err != nil {
 			return "", err
 		}
 	}
 	slog.Info("Subdomain takeover monitoring tool has correctly verified all AWS accounts belonging to organization.")
 
-	// Separate the real dangling records from the canary planted for the self-test.
-	realItems, canaryFound := canary.Split(vulnerableItemsOrg)
+	// Separate the real findings from the canaries planted for the self-test.
+	realItems, cnameCanaryFound := canary.Split(vulnerableItemsOrg)
+	realNSFindings, nsCanaryFound := canary.SplitNS(nsFindings)
 
-	if err = slack.NotifyScanResult(AWS_ORG, slackChannelID, slackChannelIDDebug, realItems, canaryFound); err != nil {
+	if err = slack.NotifyScanResult(AWS_ORG, slackChannelID, slackChannelIDDebug, realItems, realNSFindings, cnameCanaryFound, nsCanaryFound); err != nil {
 		return "", fmt.Errorf("slack notification failed %v ", err)
 	}
 
@@ -100,15 +104,18 @@ func main() {
 	lambda.Start(HandleRequest)
 }
 
-func processMessage(record events.SQSMessage) ([]string, error) {
+func processMessage(ctx context.Context, record events.SQSMessage) ([]string, []nsdelegation.Finding, error) {
 	accounts := new([]types.Account)
 	err := json.Unmarshal([]byte(record.Body), accounts)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var vulnerableItemsOrg []string
+	// NS records of every account go in one inventory, so a delegation to a zone
+	// hosted in another account of the organization is not reported.
+	nsInventory := nsdelegation.NewInventory()
 	for _, account := range *accounts {
-		vulnerableItemAccount, accountDNSRecord, err := processAccount(&account)
+		vulnerableItemAccount, accountDNSRecord, err := processAccount(&account, nsInventory)
 		if err != nil {
 			//It does not return because the tool continue with other accounts.
 			slog.Error("Error in processing the account....", "Error", err.Error())
@@ -116,10 +123,10 @@ func processMessage(record events.SQSMessage) ([]string, error) {
 		vulnerableItemsOrg = append(vulnerableItemsOrg, vulnerableItemAccount...)
 		slog.Info("Listing DNS Record for each account...", "Account: ", account.Name, "DNS Records: ", accountDNSRecord)
 	}
-	return vulnerableItemsOrg, nil
+	return vulnerableItemsOrg, nsInventory.Check(ctx, AWS_NS_MARKER), nil
 }
 
-func processAccount(account *types.Account) ([]string, map[string]*route53.ListResourceRecordSetsOutput, error) {
+func processAccount(account *types.Account, nsInventory *nsdelegation.Inventory) ([]string, map[string]*route53.ListResourceRecordSetsOutput, error) {
 	//Create clients for r53, s3, ebs queries
 	r53Client, s3Client, ebsClient, err := createClients(account.Id)
 	if err != nil {
@@ -130,7 +137,7 @@ func processAccount(account *types.Account) ([]string, map[string]*route53.ListR
 	AWSResources := make(map[string]bool)
 
 	//List potential vulnerable CNAME record belonging to the account read from the queue
-	accountDNSRecord, err := listPotentialVulnerableDNSRecord(r53Client, DNSZonesPoitingToAWSResource)
+	accountDNSRecord, err := listPotentialVulnerableDNSRecord(r53Client, DNSZonesPoitingToAWSResource, nsInventory)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -205,7 +212,7 @@ func createClients(accountID *string) (*route53.Client, *s3.Client, *elasticbean
 	return r53Client, s3Client, ebsClient, nil
 }
 
-func listPotentialVulnerableDNSRecord(r53Client *route53.Client, DNSZonesPoitingToAWSResource map[string]*ExtractedResult) (map[string]*route53.ListResourceRecordSetsOutput, error) {
+func listPotentialVulnerableDNSRecord(r53Client *route53.Client, DNSZonesPoitingToAWSResource map[string]*ExtractedResult, nsInventory *nsdelegation.Inventory) (map[string]*route53.ListResourceRecordSetsOutput, error) {
 	//Pagination ok
 	pagination := true
 	var nextMarker *string
@@ -224,10 +231,16 @@ func listPotentialVulnerableDNSRecord(r53Client *route53.Client, DNSZonesPoiting
 	for _, hostedZone := range resultDNS {
 		pagination = true
 		nextMarker = nil
+		// The next page starts at NextRecordName/Type; NextRecordIdentifier is only
+		// set for weighted, latency, failover, ... record sets.
+		var nextName *string
+		var nextType route53Types.RRType
 		for pagination {
 			tmpExtractedResultAWSResources := make(map[string]*ExtractedResult)
 			recordSests, err := r53Client.ListResourceRecordSets(context.TODO(), &route53.ListResourceRecordSetsInput{
 				HostedZoneId:          hostedZone.Id,
+				StartRecordName:       nextName,
+				StartRecordType:       nextType,
 				StartRecordIdentifier: nextMarker,
 			})
 			if err != nil {
@@ -235,9 +248,12 @@ func listPotentialVulnerableDNSRecord(r53Client *route53.Client, DNSZonesPoiting
 			}
 			mapDNSZones[*hostedZone.Name] = recordSests
 			pagination = recordSests.IsTruncated
+			nextName = recordSests.NextRecordName
+			nextType = recordSests.NextRecordType
 			nextMarker = recordSests.NextRecordIdentifier
 			tmpExtractedResultAWSResources = extractCNAMERecords(recordSests, hostedZone)
 			maps.Copy(DNSZonesPoitingToAWSResource, tmpExtractedResultAWSResources)
+			extractNSRecords(recordSests, hostedZone, nsInventory)
 		}
 	}
 	return mapDNSZones, nil
@@ -278,6 +294,30 @@ func extractCNAMERecords(recordSetsOutput *route53.ListResourceRecordSetsOutput,
 		}
 	}
 	return possibleDanglingRecord
+}
+
+// nsRecordAdder is the subset of nsdelegation.Inventory used to collect NS
+// records, defined here so it can be mocked in tests.
+type nsRecordAdder interface {
+	AddNSRecord(zone, recordName string, nameServers []string)
+}
+
+// extractNSRecords adds the NS record sets of a public hosted zone to the
+// inventory: the apex set (the zone's own nameservers) and any delegation.
+func extractNSRecords(recordSetsOutput *route53.ListResourceRecordSetsOutput, hostedZone route53Types.HostedZone, nsInventory nsRecordAdder) {
+	if hostedZone.Config != nil && hostedZone.Config.PrivateZone {
+		return
+	}
+	for _, record := range recordSetsOutput.ResourceRecordSets {
+		if record.Type != route53Types.RRTypeNs {
+			continue
+		}
+		var nameServers []string
+		for _, rr := range record.ResourceRecords {
+			nameServers = append(nameServers, *rr.Value)
+		}
+		nsInventory.AddNSRecord(*hostedZone.Name, *record.Name, nameServers)
+	}
 }
 
 func listS3Buckets(s3Client *s3.Client, AWSResources map[string]bool) error {

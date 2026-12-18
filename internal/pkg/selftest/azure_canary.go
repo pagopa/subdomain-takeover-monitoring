@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"subdomain/internal/pkg/nsdelegation"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
@@ -33,24 +34,22 @@ func (c AzureCanary) StorageCNAME() string {
 	return fmt.Sprintf("%s.blob.core.windows.net", c.StorageAccountName)
 }
 
-// Matches reports whether a scan result item refers to this canary. Scan items
-// are formatted as "fqdn -> cname"; the fqdn contains the canary's unique DNS zone.
-func (c AzureCanary) Matches(item string) bool {
-	return strings.Contains(item, c.DNSZoneName)
+// NSRecord returns the FQDN of the canary's lame NS delegation.
+func (c AzureCanary) NSRecord() string {
+	return nsCanaryLabel + "." + c.DNSZoneName
 }
 
-// Split separates the real dangling records from the canary among the scan
-// results. found reports whether the scan detected the canary, which proves the
-// scanner is still working.
+// Split separates the real dangling CNAME records from the canary among the
+// scan results. found reports whether the CNAME canary was detected, which
+// proves the scanner is still working.
 func (c AzureCanary) Split(items []string) (real []string, found bool) {
-	for _, item := range items {
-		if c.Matches(item) {
-			found = true
-			continue
-		}
-		real = append(real, item)
-	}
-	return real, found
+	return splitCNAME(items, c.DNSZoneName)
+}
+
+// SplitNS separates the real NS delegation findings from the canary ones.
+// found reports whether the NS canary was detected as dangling.
+func (c AzureCanary) SplitNS(findings []nsdelegation.Finding) (real []nsdelegation.Finding, found bool) {
+	return splitNS(findings, c.DNSZoneName, c.NSRecord())
 }
 
 // IsSelfTestZone reports whether a resource group belongs to a self-test run,
@@ -78,8 +77,9 @@ func generateAzureNames() (rgName string, dnsZoneName string, storageAccountName
 
 // SetupAzureDanglingCNAME creates a resource group, a storage account, a DNS zone
 // and a CNAME pointing to the storage account, then deletes the storage account
-// so the record becomes dangling. The returned AzureCanary is always safe to pass
-// to Teardown, even when an error is returned.
+// so the record becomes dangling. It also adds a lame NS delegation (see
+// nsCanaryLabel) for the NS delegation check. The returned AzureCanary is always
+// safe to pass to Teardown, even when an error is returned.
 func SetupAzureDanglingCNAME(ctx context.Context, credential *azidentity.DefaultAzureCredential, subscriptionID string) (AzureCanary, error) {
 	rgName, dnsZoneName, storageAccountName, err := generateAzureNames()
 	if err != nil {
@@ -126,7 +126,7 @@ func SetupAzureDanglingCNAME(ctx context.Context, credential *azidentity.Default
 	if err != nil {
 		return canary, fmt.Errorf("setupAzureDanglingCNAME: new DNS client factory failed: %w", err)
 	}
-	_, err = dnsClientFactory.NewZonesClient().CreateOrUpdate(ctx, rgName, dnsZoneName, armdns.Zone{
+	zoneResp, err := dnsClientFactory.NewZonesClient().CreateOrUpdate(ctx, rgName, dnsZoneName, armdns.Zone{
 		Location: to.Ptr("global"),
 	}, nil)
 	if err != nil {
@@ -141,6 +141,22 @@ func SetupAzureDanglingCNAME(ctx context.Context, credential *azidentity.Default
 	}, nil)
 	if err != nil {
 		return canary, fmt.Errorf("setupAzureDanglingCNAME: create CNAME record failed: %w", err)
+	}
+
+	var nameServers []*armdns.NsRecord
+	if zoneResp.Properties != nil {
+		for _, ns := range zoneResp.Properties.NameServers {
+			nameServers = append(nameServers, &armdns.NsRecord{Nsdname: ns})
+		}
+	}
+	_, err = dnsClientFactory.NewRecordSetsClient().CreateOrUpdate(ctx, rgName, dnsZoneName, nsCanaryLabel, armdns.RecordTypeNS, armdns.RecordSet{
+		Properties: &armdns.RecordSetProperties{
+			TTL:       to.Ptr(int64(300)),
+			NsRecords: nameServers,
+		},
+	}, nil)
+	if err != nil {
+		return canary, fmt.Errorf("setupAzureDanglingCNAME: create NS record failed: %w", err)
 	}
 
 	// Delete the storage account so the CNAME is left dangling.

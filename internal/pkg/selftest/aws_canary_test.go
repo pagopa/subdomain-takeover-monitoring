@@ -1,51 +1,14 @@
 package selftest
 
 import (
+	"reflect"
 	"strings"
+	"subdomain/internal/pkg/nsdelegation"
 	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	route53Types "github.com/aws/aws-sdk-go-v2/service/route53/types"
 )
-
-func TestAWSCanaryMatches(t *testing.T) {
-	canary := AWSCanary{
-		DNSZone:    "ab12cd34ef56.net",
-		BucketName: "subdomain.ab12cd34ef56.net",
-	}
-
-	tests := []struct {
-		TestName string
-		Item     string
-		Want     bool
-	}{
-		{
-			TestName: "matches by record name",
-			Item:     "subdomain.ab12cd34ef56.net -> subdomain.ab12cd34ef56.net.s3.eu-south-1.amazonaws.com",
-			Want:     true,
-		},
-		{
-			TestName: "matches by zone only",
-			Item:     "www.ab12cd34ef56.net -> something.s3.eu-south-1.amazonaws.com",
-			Want:     true,
-		},
-		{
-			TestName: "does not match a different zone",
-			Item:     "images.example.com -> images.example.com.s3.us-east-1.amazonaws.com",
-			Want:     false,
-		},
-		{
-			TestName: "does not match empty item",
-			Item:     "",
-			Want:     false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.TestName, func(t *testing.T) {
-			if got := canary.Matches(tt.Item); got != tt.Want {
-				t.Errorf("Matches(%q) = %v, want %v", tt.Item, got, tt.Want)
-			}
-		})
-	}
-}
 
 func TestAWSCanarySplit(t *testing.T) {
 	canary := AWSCanary{
@@ -98,6 +61,60 @@ func TestAWSCanarySplit(t *testing.T) {
 				t.Errorf("Split real = %v, want %v", gotReal, tt.WantReal)
 			}
 		})
+	}
+}
+
+func TestAWSCanarySplitNS(t *testing.T) {
+	canary := AWSCanary{DNSZone: "ab12cd34ef56.net"}
+	nsCanary := nsdelegation.Finding{Kind: nsdelegation.KindDangling, Name: "ns-canary.ab12cd34ef56.net",
+		NameServers: []string{"ns-1.awsdns-01.com"}, Reasons: []string{"answer not authoritative"}}
+	real := nsdelegation.Finding{Kind: nsdelegation.KindDangling, Name: "dev.example.com",
+		NameServers: []string{"ns-3.awsdns-03.org"}, Reasons: []string{"REFUSED"}}
+	misclassified := nsCanary
+	misclassified.Kind = nsdelegation.KindUnknownZone
+
+	tests := []struct {
+		TestName  string
+		Findings  []nsdelegation.Finding
+		WantReal  []nsdelegation.Finding
+		WantFound bool
+	}{
+		{"canary alongside real findings", []nsdelegation.Finding{real, nsCanary}, []nsdelegation.Finding{real}, true},
+		{"canary missing", []nsdelegation.Finding{real}, []nsdelegation.Finding{real}, false},
+		{"canary not reported as dangling", []nsdelegation.Finding{misclassified}, nil, false},
+		{"empty input", nil, nil, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.TestName, func(t *testing.T) {
+			gotReal, gotFound := canary.SplitNS(tt.Findings)
+			if gotFound != tt.WantFound {
+				t.Errorf("SplitNS found = %v, want %v", gotFound, tt.WantFound)
+			}
+			if !reflect.DeepEqual(gotReal, tt.WantReal) {
+				t.Errorf("SplitNS real = %+v, want %+v", gotReal, tt.WantReal)
+			}
+		})
+	}
+}
+
+func TestAWSCanaryTeardownChanges(t *testing.T) {
+	canary := AWSCanary{DNSZone: "ab12cd34ef56.net"}
+	records := []route53Types.ResourceRecordSet{
+		{Name: aws.String("ab12cd34ef56.net."), Type: route53Types.RRTypeNs},
+		{Name: aws.String("ab12cd34ef56.net."), Type: route53Types.RRTypeSoa},
+		{Name: aws.String("ns-canary.ab12cd34ef56.net."), Type: route53Types.RRTypeNs},
+		{Name: aws.String("subdomain.ab12cd34ef56.net."), Type: route53Types.RRTypeCname},
+	}
+	var got []string
+	for _, change := range canary.teardownChanges(records) {
+		if change.Action != route53Types.ChangeActionDelete {
+			t.Errorf("change action = %s, want DELETE", change.Action)
+		}
+		got = append(got, *change.ResourceRecordSet.Name+" "+string(change.ResourceRecordSet.Type))
+	}
+	want := []string{"ns-canary.ab12cd34ef56.net. NS", "subdomain.ab12cd34ef56.net. CNAME"}
+	if !equalStringSlices(got, want) {
+		t.Errorf("teardownChanges() deletes %v, want %v (apex NS and SOA must be kept)", got, want)
 	}
 }
 

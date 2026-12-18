@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
+	"subdomain/internal/pkg/nsdelegation"
 
 	slackapi "github.com/slack-go/slack"
 )
@@ -28,26 +30,66 @@ var sendNotification = SendSlackNotification
 // Notification message templates; each takes the org name as its %s argument.
 const (
 	goodNotificationText = "All DNS records in %s are secure and properly configured."
-	badNotificationText  = "Attention: Potentially vulnerable resources detected in %s. These may be susceptible to subdomain takeover.\nThe pointed resources do not seem to belong to the organization. Please remove any dangling DNS records from the hosted zones to mitigate the risk.\n"
-	canaryNotFoundText   = "Self-test FAILED in %s: the canary dangling record was not detected, so the scanner may be broken."
+	badNotificationText  = "Attention: subdomain takeover risks detected in %s."
+	canaryNotFoundText   = "Self-test FAILED in %s: the %s canary was not detected, so that check may be broken and its results were not reported."
 )
 
-// NotifyScanResult sends the appropriate Slack notification for a scan outcome:
-//   - the canary was not detected
-//   - real dangling records were found
+// Section headings of the bad notification, one attachment each, most urgent first.
+const (
+	unknownZoneTitle   = "🚨 Possible active takeover: a zone that is not in the organization inventory answers for these delegations. Confirm who owns it now (it may also live in an account or subscription the scanner cannot read)."
+	danglingNSTitle    = "⚠️ Dangling NS delegations: these nameservers do not serve the zone, so anyone can create it on the provider and take the subdomain over. Remove the NS record from the parent zone."
+	danglingCNAMETitle = "⚠️ Dangling CNAME records: the pointed resources do not seem to belong to the organization. Remove the dangling records from the hosted zones."
+	misconfiguredTitle = "ℹ️ Misconfigured NS records: these nameserver hostnames do not exist. They cannot be taken over, but the delegation relies on fewer nameservers. Fix the NS record."
+)
+
+// NotifyScanResult sends the appropriate Slack notifications for a scan outcome:
+//   - a canary was not detected: self-test failure to the debug channel; the
+//     results of that check are dropped, the other check is still reported
+//   - dangling CNAME records or NS delegation findings were found
 //   - otherwise: everything is secure
-func NotifyScanResult(org string, channelID string, channelIDDebug string, realItems []string, canaryFound bool) error {
-	switch {
-	case !canaryFound:
-		slog.Error("Self-test failed: the canary dangling record was not detected")
-		message := fmt.Sprintf(canaryNotFoundText, org)
-		return sendNotification(channelIDDebug, message)
-	case len(realItems) > 0:
-		resourceListText := FormatBulletList(realItems)
-		message := fmt.Sprintf(badNotificationText, org)
-		return sendNotification(channelID, message, resourceListText)
-	default:
-		message := fmt.Sprintf(goodNotificationText, org)
-		return sendNotification(channelIDDebug, message)
+func NotifyScanResult(org string, channelID string, channelIDDebug string, cnameItems []string, nsFindings []nsdelegation.Finding, cnameCanaryFound, nsCanaryFound bool) error {
+	var failed []string
+	if !cnameCanaryFound {
+		failed, cnameItems = append(failed, "CNAME"), nil
 	}
+	if !nsCanaryFound {
+		failed, nsFindings = append(failed, "NS delegation"), nil
+	}
+	if len(failed) > 0 {
+		slog.Error("Self-test failed: canary not detected", "checks", failed)
+		if err := sendNotification(channelIDDebug, fmt.Sprintf(canaryNotFoundText, org, strings.Join(failed, " and "))); err != nil {
+			return err
+		}
+	}
+	if sections := reportSections(cnameItems, nsFindings); len(sections) > 0 {
+		return sendNotification(channelID, fmt.Sprintf(badNotificationText, org), sections...)
+	}
+	if len(failed) > 0 {
+		return nil
+	}
+	return sendNotification(channelIDDebug, fmt.Sprintf(goodNotificationText, org))
+}
+
+// reportSections renders one section per kind of finding, most urgent first,
+// skipping empty ones.
+func reportSections(cnameItems []string, nsFindings []nsdelegation.Finding) []string {
+	byKind := map[nsdelegation.Kind][]string{}
+	for _, f := range nsFindings {
+		byKind[f.Kind] = append(byKind[f.Kind], f.String())
+	}
+	var sections []string
+	for _, s := range []struct {
+		title string
+		items []string
+	}{
+		{unknownZoneTitle, byKind[nsdelegation.KindUnknownZone]},
+		{danglingNSTitle, byKind[nsdelegation.KindDangling]},
+		{danglingCNAMETitle, cnameItems},
+		{misconfiguredTitle, byKind[nsdelegation.KindMisconfigured]},
+	} {
+		if len(s.items) > 0 {
+			sections = append(sections, s.title+"\n"+FormatBulletList(s.items))
+		}
+	}
+	return sections
 }

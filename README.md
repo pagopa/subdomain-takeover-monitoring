@@ -35,6 +35,29 @@ make clean
 
 This solution leverages cloud-native services to monitor DNS records across different providers. It includes specific implementations for both **AWS** and **Azure** to cover a wide range of cloud environments.
 
+### NS delegation check (AWS and Azure)
+
+Both scans also look for NS delegations that can be (or already were) taken over. NS records are read from the zones already being scanned (no extra permissions). The check uses:
+
+- the delegations inside our zones;
+- the delegation the parent publishes for each zone apex, read from public DNS (the parent can be outside the cloud, e.g. the registrar).
+
+Every nameserver of every delegation is then queried directly (non-recursive `SOA`). The Slack report groups the results per delegation (one line per domain), in sections ordered by urgency:
+
+- **Possible active takeover**: a nameserver of the scanned provider (`awsdns-*` for AWS, `azure-dns.*` for Azure) answers for the zone, but it is not assigned to any zone of that name in the organization.
+- **Dangling NS delegation**: the answer is not an authoritative `NOERROR` with the zone's `SOA` (`REFUSED`, `SERVFAIL`, `NXDOMAIN`, referral, no response), or the nameserver's domain is not registered. Anyone can re-create the zone (or register the domain) and serve it.
+- **Misconfigured NS record**: the nameserver hostname does not exist, but its domain is owned (e.g. a typo under `azure-dns.com`). Broken, not claimable.
+
+A nameserver that cannot be resolved because of a resolver failure is logged and skipped, not reported.
+
+Limits:
+
+- The inventory check covers only the provider of the Lambda running it. A zone delegated to the other cloud and already taken over is not reported; if it is dangling, it is still reported as lame.
+- A zone that is deleted while its parent lives outside the cloud is no longer in the inventory, so it is not checked.
+- The Lambdas need outbound DNS (UDP/TCP 53) to the internet.
+
+The self-test canary zone also contains a lame NS delegation (`ns-canary.<zone>`), so every run proves the NS check still detects it.
+
 ### Subdomain Takeover Monitoring - Azure Implementation
 
 This part of the solution focuses on detecting vulnerabilities in Azure resources.

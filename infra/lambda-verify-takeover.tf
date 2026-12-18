@@ -13,7 +13,7 @@ module "lambda_aws_verify-takeover" {
   publish = true
 
   memory_size = 128
-  timeout     = 180
+  timeout     = 900 // NS delegation probes add DNS round-trips per zone
 
   logging_log_group                 = "/aws/lambda/aws_verify-takeover-${var.env}"
   cloudwatch_logs_retention_in_days = 7
