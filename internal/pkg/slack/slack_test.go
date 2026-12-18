@@ -127,3 +127,26 @@ func TestNotifyScanResultPropagatesError(t *testing.T) {
 		t.Errorf("NotifyScanResult() error = %v, want %v", err, wantErr)
 	}
 }
+
+func TestNotifyScanResultDebugFailureStillSendsFindings(t *testing.T) {
+	debugErr := errors.New("debug channel unavailable")
+	original := sendNotification
+	var sent []string
+	sendNotification = func(channelID, message string, attachments ...string) error {
+		sent = append(sent, channelID+": "+message)
+		if channelID == "DEBUG" {
+			return debugErr
+		}
+		return nil
+	}
+	t.Cleanup(func() { sendNotification = original })
+
+	cname := []string{"www.example.com -> bucket.s3.eu-south-1.amazonaws.com"}
+	err := NotifyScanResult("aws", "MAIN", "DEBUG", cname, nil, true, false)
+	if !errors.Is(err, debugErr) {
+		t.Fatalf("NotifyScanResult() error = %v, want debug error", err)
+	}
+	if len(sent) != 2 || !strings.HasPrefix(sent[0], "DEBUG: ") || !strings.HasPrefix(sent[1], "MAIN: ") {
+		t.Fatalf("sent = %q, want debug self-test notification followed by main findings alert", sent)
+	}
+}

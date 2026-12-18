@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"subdomain/internal/pkg/nsdelegation"
 
@@ -128,7 +129,9 @@ func SetupDanglingCNAME(ctx context.Context, r53Client *route53.Client, s3Client
 		},
 	})
 	if err != nil {
-		return canary, fmt.Errorf("setupDanglingCNAME: create NS record failed: %w", err)
+		// The CNAME self-test and scan must still run; the missing NS canary
+		// makes the NS self-test fail on its own.
+		slog.Error("setupDanglingCNAME: create NS record failed", "error", err)
 	}
 
 	// Delete the bucket so the CNAME is left dangling.

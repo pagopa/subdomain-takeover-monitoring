@@ -1,6 +1,7 @@
 package slack
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -36,9 +37,10 @@ const (
 
 // Section headings of the bad notification, one attachment each, most urgent first.
 const (
-	unknownZoneTitle   = "🚨 Possible active takeover: a zone that is not in the organization inventory answers for these delegations. Confirm who owns it now (it may also live in an account or subscription the scanner cannot read)."
+	unknownZoneTitle   = "🚨 Possible active takeover: a zone that is not in the organization inventory answers for these delegations. Confirm who owns it now (it may also live in an account or subscription the scanner cannot read). Each line shows what the zone serves: IPs outside the organization or a wildcard point to a takeover."
 	danglingNSTitle    = "⚠️ Dangling NS delegations: these nameservers do not serve the zone, so anyone can create it on the provider and take the subdomain over. Remove the NS record from the parent zone."
 	danglingCNAMETitle = "⚠️ Dangling CNAME records: the pointed resources do not seem to belong to the organization. Remove the dangling records from the hosted zones."
+	lameNSTitle        = "⚠️ Lame NS delegations: these nameservers do not serve the zone. They are not AWS or Azure nameservers, so whether anyone can claim the zone depends on who runs them. Check with their operator, or remove the NS record if it is unused."
 	misconfiguredTitle = "ℹ️ Misconfigured NS records: these nameserver hostnames do not exist. They cannot be taken over, but the delegation relies on fewer nameservers. Fix the NS record."
 )
 
@@ -55,19 +57,26 @@ func NotifyScanResult(org string, channelID string, channelIDDebug string, cname
 	if !nsCanaryFound {
 		failed, nsFindings = append(failed, "NS delegation"), nil
 	}
+	var errs []error
 	if len(failed) > 0 {
 		slog.Error("Self-test failed: canary not detected", "checks", failed)
 		if err := sendNotification(channelIDDebug, fmt.Sprintf(canaryNotFoundText, org, strings.Join(failed, " and "))); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
 	if sections := reportSections(cnameItems, nsFindings); len(sections) > 0 {
-		return sendNotification(channelID, fmt.Sprintf(badNotificationText, org), sections...)
+		if err := sendNotification(channelID, fmt.Sprintf(badNotificationText, org), sections...); err != nil {
+			errs = append(errs, err)
+		}
+		return errors.Join(errs...)
 	}
 	if len(failed) > 0 {
-		return nil
+		return errors.Join(errs...)
 	}
-	return sendNotification(channelIDDebug, fmt.Sprintf(goodNotificationText, org))
+	if err := sendNotification(channelIDDebug, fmt.Sprintf(goodNotificationText, org)); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
 // reportSections renders one section per kind of finding, most urgent first,
@@ -85,6 +94,7 @@ func reportSections(cnameItems []string, nsFindings []nsdelegation.Finding) []st
 		{unknownZoneTitle, byKind[nsdelegation.KindUnknownZone]},
 		{danglingNSTitle, byKind[nsdelegation.KindDangling]},
 		{danglingCNAMETitle, cnameItems},
+		{lameNSTitle, byKind[nsdelegation.KindLame]},
 		{misconfiguredTitle, byKind[nsdelegation.KindMisconfigured]},
 	} {
 		if len(s.items) > 0 {

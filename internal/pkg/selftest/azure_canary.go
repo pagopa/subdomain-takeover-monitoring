@@ -3,6 +3,7 @@ package selftest
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strings"
 	"subdomain/internal/pkg/nsdelegation"
 
@@ -156,7 +157,9 @@ func SetupAzureDanglingCNAME(ctx context.Context, credential *azidentity.Default
 		},
 	}, nil)
 	if err != nil {
-		return canary, fmt.Errorf("setupAzureDanglingCNAME: create NS record failed: %w", err)
+		// The CNAME self-test and scan must still run; the missing NS canary
+		// makes the NS self-test fail on its own.
+		slog.Error("setupAzureDanglingCNAME: create NS record failed", "error", err)
 	}
 
 	// Delete the storage account so the CNAME is left dangling.
