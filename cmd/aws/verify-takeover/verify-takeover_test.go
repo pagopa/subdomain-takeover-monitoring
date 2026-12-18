@@ -314,6 +314,56 @@ func TestExtractCNAMERecords(t *testing.T) {
 	}
 }
 
+type recordedNS struct {
+	Zone, Name  string
+	NameServers []string
+}
+
+type fakeNSInventory struct{ records []recordedNS }
+
+func (f *fakeNSInventory) AddNSRecord(zone, recordName string, nameServers []string) {
+	f.records = append(f.records, recordedNS{zone, recordName, nameServers})
+}
+
+func TestExtractNSRecords(t *testing.T) {
+	records := &route53.ListResourceRecordSetsOutput{
+		ResourceRecordSets: []route53Types.ResourceRecordSet{
+			{Name: aws.String("example.com."), Type: route53Types.RRTypeNs, ResourceRecords: []route53Types.ResourceRecord{
+				{Value: aws.String("ns-1.awsdns-01.com.")}, {Value: aws.String("ns-2.awsdns-02.net.")},
+			}},
+			{Name: aws.String("example.com."), Type: route53Types.RRTypeSoa, ResourceRecords: []route53Types.ResourceRecord{
+				{Value: aws.String("ns-1.awsdns-01.com. awsdns-hostmaster.amazon.com. 1 7200 900 1209600 86400")},
+			}},
+			{Name: aws.String("dev.example.com."), Type: route53Types.RRTypeNs, ResourceRecords: []route53Types.ResourceRecord{
+				{Value: aws.String("ns-3.awsdns-03.org.")},
+			}},
+			{Name: aws.String("www.example.com."), Type: route53Types.RRTypeCname, ResourceRecords: []route53Types.ResourceRecord{
+				{Value: aws.String("example.com")},
+			}},
+		},
+	}
+	publicZone := route53Types.HostedZone{Name: aws.String("example.com.")}
+	privateZone := route53Types.HostedZone{Name: aws.String("example.com."), Config: &route53Types.HostedZoneConfig{PrivateZone: true}}
+
+	got := &fakeNSInventory{}
+	extractNSRecords(records, publicZone, got)
+	want := []recordedNS{
+		{"example.com.", "example.com.", []string{"ns-1.awsdns-01.com.", "ns-2.awsdns-02.net."}},
+		{"example.com.", "dev.example.com.", []string{"ns-3.awsdns-03.org."}},
+	}
+	gotJSON, _ := json.Marshal(got.records)
+	wantJSON, _ := json.Marshal(want)
+	if string(gotJSON) != string(wantJSON) {
+		t.Errorf("public zone: extractNSRecords() = %s, want %s", gotJSON, wantJSON)
+	}
+
+	got = &fakeNSInventory{}
+	extractNSRecords(records, privateZone, got)
+	if len(got.records) != 0 {
+		t.Errorf("private zone: extractNSRecords() = %v, want no records", got.records)
+	}
+}
+
 func TestProcessMessage(t *testing.T) {
 	accountId := "637423468901"
 	name := "ppa-subdomain-dev"
@@ -339,7 +389,7 @@ func TestProcessMessage(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.TestName, func(t *testing.T) {
-			_, err := processMessage(tt.Record)
+			_, _, err := processMessage(context.Background(), tt.Record)
 			if tt.WantErrorCondition && tt.WantError != err {
 				t.Errorf("processMessage() = %v, want %v", err, tt.WantError)
 			}

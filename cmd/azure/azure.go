@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"subdomain/internal/pkg/logger"
+	"subdomain/internal/pkg/nsdelegation"
 	"subdomain/internal/pkg/selftest"
 	"subdomain/internal/pkg/slack"
 
@@ -20,7 +21,8 @@ import (
 )
 
 const (
-	AZURE_ORG = "azure"
+	AZURE_ORG       = "azure"
+	AZURE_NS_MARKER = "azure-dns." // Azure DNS nameservers are ns<n>-<nn>.azure-dns.<tld>
 )
 
 type AFDProfile struct {
@@ -163,6 +165,48 @@ func getDnsCNAMERecords(resources map[string]struct{}, dnsZone armdns.Zone, subs
 	return vulnerableResources, nil
 }
 
+// nsRecordAdder is the subset of nsdelegation.Inventory used to collect NS
+// records, defined here so it can be mocked in tests.
+type nsRecordAdder interface {
+	AddNSRecord(zone, recordName string, nameServers []string)
+}
+
+// addNSRecords adds the NS record sets of a public DNS zone to the inventory:
+// the apex set (the zone's own nameservers) and any delegation.
+func addNSRecords(ctx context.Context, recordSets *armdns.RecordSetsClient, nsInventory nsRecordAdder, dnsZone armdns.Zone) error {
+	if dnsZone.Properties != nil && dnsZone.Properties.ZoneType != nil && *dnsZone.Properties.ZoneType == armdns.ZoneTypePrivate {
+		return nil
+	}
+	resourceGroup, err := getResourceGroupFromResourceID(*dnsZone.ID)
+	if err != nil {
+		return fmt.Errorf("failed to get resource group: %v", err)
+	}
+	pager := recordSets.NewListByTypePager(resourceGroup, *dnsZone.Name, armdns.RecordTypeNS, nil)
+	for pager.More() {
+		page, err := pager.NextPage(ctx)
+		if err != nil {
+			return fmt.Errorf("NS recordSetPager failed to advance page: %v", err)
+		}
+		addNSRecordSets(nsInventory, *dnsZone.Name, page.Value)
+	}
+	return nil
+}
+
+func addNSRecordSets(nsInventory nsRecordAdder, zoneName string, records []*armdns.RecordSet) {
+	for _, record := range records {
+		if record == nil || record.Properties == nil || record.Properties.Fqdn == nil {
+			continue
+		}
+		var nameServers []string
+		for _, ns := range record.Properties.NsRecords {
+			if ns != nil && ns.Nsdname != nil {
+				nameServers = append(nameServers, *ns.Nsdname)
+			}
+		}
+		nsInventory.AddNSRecord(zoneName, *record.Properties.Fqdn, nameServers)
+	}
+}
+
 func isVulnerableResource(resources map[string]struct{}, cname string) bool {
 	_, exists := resources[cname]
 	return !exists
@@ -294,6 +338,7 @@ func HandleRequest(ctx context.Context, event interface{}) (result string, err e
 	delete(allVulnerableResources, canary.StorageCNAME())
 
 	var detectedVulnerabilities []string
+	nsInventory := nsdelegation.NewInventory()
 	for _, subscriptionID := range subscriptionIDs {
 		clientFactory, err := armdns.NewClientFactory(subscriptionID, credential, nil)
 		if err != nil {
@@ -320,17 +365,23 @@ func HandleRequest(ctx context.Context, event interface{}) (result string, err e
 					return "", err
 				}
 				detectedVulnerabilities = append(detectedVulnerabilities, cnameRecords...)
+				// An NS listing failure must not stop the CNAME scan: log it and go on.
+				if err := addNSRecords(cntx, clientFactory.NewRecordSetsClient(), nsInventory, *dnsZone); err != nil {
+					slog.Error("NS records not read, zone left out of the NS delegation check", "zone", *dnsZone.Name, "Error", err.Error())
+				}
 			}
 		}
 	}
+	nsFindings := nsInventory.Check(cntx, AZURE_NS_MARKER)
 	slog.Info("Subdomain takeover monitoring tool has correctly verified all Azure accounts belonging to organization.")
 
-	// Separate the real dangling records from the canary
-	realItems, canaryFound := canary.Split(detectedVulnerabilities)
+	// Separate the real findings from the canaries
+	realItems, cnameCanaryFound := canary.Split(detectedVulnerabilities)
+	realNSFindings, nsCanaryFound := canary.SplitNS(nsFindings)
 
 	slackChannelID := os.Getenv("CHANNEL_ID")
 	slackChannelIDDebug := os.Getenv("CHANNEL_ID_DEBUG")
-	if err = slack.NotifyScanResult(AZURE_ORG, slackChannelID, slackChannelIDDebug, realItems, canaryFound); err != nil {
+	if err = slack.NotifyScanResult(AZURE_ORG, slackChannelID, slackChannelIDDebug, realItems, realNSFindings, cnameCanaryFound, nsCanaryFound); err != nil {
 		return "", fmt.Errorf("slack notification failed %v", err)
 	}
 	slog.Debug("Subdomain takeover monitoring tool sent the result of execution via Slack.")

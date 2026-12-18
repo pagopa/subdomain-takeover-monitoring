@@ -5,7 +5,8 @@ resource "null_resource" "azure_function_binary" {
         filesha256(local.azure_src_path),
         filesha256("${path.module}/../internal/pkg/slack/slack.go"),
       ],
-      [for f in fileset("${path.module}/../internal/pkg/selftest", "*.go") : filesha256("${path.module}/../internal/pkg/selftest/${f}")]
+      [for f in fileset("${path.module}/../internal/pkg/selftest", "*.go") : filesha256("${path.module}/../internal/pkg/selftest/${f}")],
+      [for f in fileset("${path.module}/../internal/pkg/nsdelegation", "*.go") : filesha256("${path.module}/../internal/pkg/nsdelegation/${f}")]
     )))
   }
 

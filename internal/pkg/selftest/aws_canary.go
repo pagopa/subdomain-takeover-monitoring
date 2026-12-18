@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"subdomain/internal/pkg/nsdelegation"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/route53"
@@ -21,24 +22,21 @@ type AWSCanary struct {
 	HostedZoneID string // populated after the hosted zone is created
 }
 
-// Matches reports whether a scan result item refers to this canary. Scan items
-// are formatted as "name -> resourceDNSName"; both halves contain the canary's
-// unique random DNS zone, so a substring check is sufficient.
-func (c AWSCanary) Matches(item string) bool {
-	return strings.Contains(item, c.DNSZone)
+// NSRecord returns the name of the canary's lame NS delegation.
+func (c AWSCanary) NSRecord() string {
+	return nsCanaryLabel + "." + c.DNSZone
 }
 
-// Split separates the real dangling records from the canary among the scan
-// results.
+// Split separates the real dangling CNAME records from the canary among the
+// scan results. found reports whether the CNAME canary was detected.
 func (c AWSCanary) Split(items []string) (real []string, found bool) {
-	for _, item := range items {
-		if c.Matches(item) {
-			found = true
-			continue
-		}
-		real = append(real, item)
-	}
-	return real, found
+	return splitCNAME(items, c.DNSZone)
+}
+
+// SplitNS separates the real NS delegation findings from the canary ones.
+// found reports whether the NS canary was detected as dangling.
+func (c AWSCanary) SplitNS(findings []nsdelegation.Finding) (real []nsdelegation.Finding, found bool) {
+	return splitNS(findings, c.DNSZone, c.NSRecord())
 }
 
 // generateAWSNames returns a random DNS zone and the bucket name derived from it.
@@ -53,7 +51,8 @@ func generateAWSNames() (dnsZone string, bucketName string, err error) {
 }
 
 // SetupDanglingCNAME creates a hosted zone, an S3 bucket and a CNAME pointing
-// to the bucket, then deletes the bucket so the record becomes dangling.
+// to the bucket, then deletes the bucket so the record becomes dangling. It also
+// adds a lame NS delegation (see nsCanaryLabel) for the NS delegation check.
 func SetupDanglingCNAME(ctx context.Context, r53Client *route53.Client, s3Client *s3.Client, region string) (AWSCanary, error) {
 	dnsZone, bucketName, err := generateAWSNames()
 	if err != nil {
@@ -108,6 +107,30 @@ func SetupDanglingCNAME(ctx context.Context, r53Client *route53.Client, s3Client
 		return canary, fmt.Errorf("setupDanglingCNAME: create CNAME record failed: %w", err)
 	}
 
+	var nameServers []route53Types.ResourceRecord
+	for _, ns := range zoneResp.DelegationSet.NameServers {
+		nameServers = append(nameServers, route53Types.ResourceRecord{Value: aws.String(ns)})
+	}
+	_, err = r53Client.ChangeResourceRecordSets(ctx, &route53.ChangeResourceRecordSetsInput{
+		HostedZoneId: aws.String(canary.HostedZoneID),
+		ChangeBatch: &route53Types.ChangeBatch{
+			Changes: []route53Types.Change{
+				{
+					Action: route53Types.ChangeActionCreate,
+					ResourceRecordSet: &route53Types.ResourceRecordSet{
+						Name:            aws.String(canary.NSRecord()),
+						Type:            route53Types.RRTypeNs,
+						TTL:             aws.Int64(300),
+						ResourceRecords: nameServers,
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		return canary, fmt.Errorf("setupDanglingCNAME: create NS record failed: %w", err)
+	}
+
 	// Delete the bucket so the CNAME is left dangling.
 	if err = deleteBucket(ctx, s3Client, canary.BucketName); err != nil {
 		return canary, fmt.Errorf("setupDanglingCNAME: delete bucket failed: %w", err)
@@ -127,18 +150,7 @@ func (c AWSCanary) Teardown(ctx context.Context, r53Client *route53.Client, s3Cl
 			return fmt.Errorf("teardown: list resource record sets failed: %w", err)
 		}
 
-		var changes []route53Types.Change
-		for _, rec := range records.ResourceRecordSets {
-			// Route53 rejects deleting a hosted zone until only its auto-managed NS
-			// and SOA records remain, so delete every other record and keep those.
-			if rec.Type != route53Types.RRTypeNs && rec.Type != route53Types.RRTypeSoa {
-				recCopy := rec
-				changes = append(changes, route53Types.Change{
-					Action:            route53Types.ChangeActionDelete,
-					ResourceRecordSet: &recCopy,
-				})
-			}
-		}
+		changes := c.teardownChanges(records.ResourceRecordSets)
 		if len(changes) > 0 {
 			_, err = r53Client.ChangeResourceRecordSets(ctx, &route53.ChangeResourceRecordSetsInput{
 				HostedZoneId: aws.String(c.HostedZoneID),
@@ -165,6 +177,25 @@ func (c AWSCanary) Teardown(ctx context.Context, r53Client *route53.Client, s3Cl
 	}
 
 	return nil
+}
+
+// teardownChanges returns the deletions needed before the canary zone can be
+// deleted: Route53 rejects deleting a hosted zone until only its auto-managed
+// apex NS and SOA records remain, so every other record (including the NS
+// canary delegation) is deleted.
+func (c AWSCanary) teardownChanges(records []route53Types.ResourceRecordSet) []route53Types.Change {
+	var changes []route53Types.Change
+	for _, rec := range records {
+		isApex := strings.TrimSuffix(aws.ToString(rec.Name), ".") == c.DNSZone
+		if rec.Type == route53Types.RRTypeSoa || (rec.Type == route53Types.RRTypeNs && isApex) {
+			continue
+		}
+		changes = append(changes, route53Types.Change{
+			Action:            route53Types.ChangeActionDelete,
+			ResourceRecordSet: &rec,
+		})
+	}
+	return changes
 }
 
 func deleteBucket(ctx context.Context, s3Client *s3.Client, bucketName string) error {

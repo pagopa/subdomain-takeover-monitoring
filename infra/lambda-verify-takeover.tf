@@ -5,7 +5,8 @@ resource "null_resource" "verify-takeover_binary" {
         filesha256(local.aws_verify-takeover_src_path),
         filesha256("${path.module}/../internal/pkg/slack/slack.go"),
       ],
-      [for f in fileset("${path.module}/../internal/pkg/selftest", "*.go") : filesha256("${path.module}/../internal/pkg/selftest/${f}")]
+      [for f in fileset("${path.module}/../internal/pkg/selftest", "*.go") : filesha256("${path.module}/../internal/pkg/selftest/${f}")],
+      [for f in fileset("${path.module}/../internal/pkg/nsdelegation", "*.go") : filesha256("${path.module}/../internal/pkg/nsdelegation/${f}")]
     )))
   }
   provisioner "local-exec" {
@@ -39,7 +40,7 @@ module "lambda_aws_verify-takeover" {
   publish = true
 
   memory_size = 128
-  timeout     = 180
+  timeout     = 900 // NS delegation probes add DNS round-trips per zone
 
   logging_log_group                 = "/aws/lambda/aws_verify-takeover-${var.env}"
   cloudwatch_logs_retention_in_days = 7

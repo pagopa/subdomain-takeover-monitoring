@@ -5,43 +5,6 @@ import (
 	"testing"
 )
 
-func TestAzureCanaryMatches(t *testing.T) {
-	canary := AzureCanary{
-		DNSZoneName:        "ab12cd34ef56.net",
-		StorageAccountName: "mystorageab12cd34ef56",
-	}
-
-	tests := []struct {
-		TestName string
-		Item     string
-		Want     bool
-	}{
-		{
-			TestName: "matches by fqdn zone",
-			Item:     "www.ab12cd34ef56.net -> mystorageab12cd34ef56.blob.core.windows.net",
-			Want:     true,
-		},
-		{
-			TestName: "does not match a different zone",
-			Item:     "app.example.com -> app.azurewebsites.net",
-			Want:     false,
-		},
-		{
-			TestName: "does not match empty item",
-			Item:     "",
-			Want:     false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.TestName, func(t *testing.T) {
-			if got := canary.Matches(tt.Item); got != tt.Want {
-				t.Errorf("Matches(%q) = %v, want %v", tt.Item, got, tt.Want)
-			}
-		})
-	}
-}
-
 func TestAzureCanarySplit(t *testing.T) {
 	canary := AzureCanary{DNSZoneName: "ab12cd34ef56.net"}
 	canaryItem := "www.ab12cd34ef56.net -> mystorageab12cd34ef56.blob.core.windows.net"

@@ -9,6 +9,7 @@ import (
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/cdn/armcdn/v2"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/dns/armdns"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -74,6 +75,34 @@ func (m *mockClientFactory) NewAFDCustomDomainsClient() AFDCustomDomainsClient {
 func (m *mockClientFactory) NewAFDProfilesClient() AFDProfilesClient {
 	args := m.Called()
 	return args.Get(0).(AFDProfilesClient)
+}
+
+type fakeNSInventory struct{ records [][]string }
+
+func (f *fakeNSInventory) AddNSRecord(zone, recordName string, nameServers []string) {
+	f.records = append(f.records, append([]string{zone, recordName}, nameServers...))
+}
+
+func TestAddNSRecordSets(t *testing.T) {
+	records := []*armdns.RecordSet{
+		{Properties: &armdns.RecordSetProperties{
+			Fqdn:      to.Ptr("example.com."),
+			NsRecords: []*armdns.NsRecord{{Nsdname: to.Ptr("ns1-02.azure-dns.com.")}, nil, {Nsdname: to.Ptr("ns2-02.azure-dns.net.")}},
+		}},
+		nil,
+		{Properties: nil},
+		{Properties: &armdns.RecordSetProperties{NsRecords: []*armdns.NsRecord{{Nsdname: to.Ptr("ns1-07.azure-dns.com.")}}}}, // no FQDN
+		{Properties: &armdns.RecordSetProperties{
+			Fqdn:      to.Ptr("dev.example.com."),
+			NsRecords: []*armdns.NsRecord{{Nsdname: to.Ptr("ns1-07.azure-dns.com.")}},
+		}},
+	}
+	got := &fakeNSInventory{}
+	addNSRecordSets(got, "example.com", records)
+	assert.Equal(t, [][]string{
+		{"example.com", "example.com.", "ns1-02.azure-dns.com.", "ns2-02.azure-dns.net."},
+		{"example.com", "dev.example.com.", "ns1-07.azure-dns.com."},
+	}, got.records)
 }
 
 // Test getResourceGroupFromID
