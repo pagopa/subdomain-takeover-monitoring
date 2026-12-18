@@ -9,6 +9,7 @@ import (
 	"context"
 	"log/slog"
 	"maps"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -20,6 +21,13 @@ const (
 	// look so, DNS traffic is intercepted (transparent proxy stripping the AA
 	// flag) and every nameserver would look lame.
 	controlNameServer = "a.root-servers.net"
+)
+
+// Nameserver hostnames of the cloud DNS services where anyone can create a zone
+// of any name: a delegation they do not serve can be re-created by anyone.
+var (
+	AWSNameServers   = regexp.MustCompile(`^ns-\d+\.awsdns-\d+\.(com|net|org|co\.uk)$`)
+	AzureNameServers = regexp.MustCompile(`^ns\d-\d+\.azure-dns\.(com|net|org|info)$`)
 )
 
 // Inventory collects the NS records read from the cloud provider APIs. It is
@@ -61,9 +69,12 @@ const (
 	// delegated zone, but no inventory zone of that name uses it. The zone may
 	// already be taken over, or live in an account/subscription not scanned.
 	KindUnknownZone Kind = iota
-	// KindDangling: the nameservers do not serve the zone (or their domain can
-	// be registered), so anyone can claim the delegation.
+	// KindDangling: cloud provider nameservers do not serve the zone (or the
+	// nameserver domain can be registered), so anyone can claim the delegation.
 	KindDangling
+	// KindLame: other nameservers do not serve the zone. Whether it can be
+	// claimed depends on who runs them.
+	KindLame
 	// KindMisconfigured: the nameserver hostname does not exist under a domain
 	// someone already owns. The delegation is broken but cannot be claimed.
 	KindMisconfigured
@@ -75,10 +86,12 @@ type Finding struct {
 	Name        string
 	NameServers []string
 	Reasons     []string // Reasons[i] explains NameServers[i]; empty for KindUnknownZone
+	Evidence    string   // KindUnknownZone only: what the zone serves and who owns those IPs
 }
 
 // String renders the finding on one line, listing nameservers that share a
-// reason together: "name -> ns1, ns2 (REFUSED); ns3 (no response)".
+// reason together: "name -> ns1, ns2 (REFUSED); ns3 (no response)", followed
+// by the evidence if any.
 func (f Finding) String() string {
 	var b strings.Builder
 	b.WriteString(f.Name + " -> ")
@@ -94,6 +107,9 @@ func (f Finding) String() string {
 		if last := i == len(f.NameServers)-1; (last || f.Reasons[i+1] != f.Reasons[i]) && f.Reasons[i] != "" {
 			b.WriteString(" (" + f.Reasons[i] + ")")
 		}
+	}
+	if f.Evidence != "" {
+		b.WriteString(" | " + f.Evidence)
 	}
 	return b.String()
 }
@@ -112,19 +128,19 @@ const (
 type resolver interface {
 	parentDelegation(ctx context.Context, zone string) ([]string, error)
 	probe(ctx context.Context, nameServer, zone string) (st status, reason string)
+	evidence(ctx context.Context, nameServer, zone string) string
 }
 
 // Check probes every nameserver of every delegation (the ones read from our
 // zones plus the ones parents publish for our zone apexes) and returns one
 // finding per delegation and Kind, sorted by Kind then name. The inventory
-// check (KindUnknownZone) is limited to nameservers whose hostname contains
-// providerMarker (e.g. "awsdns-"), since the inventory only knows that
-// provider's zones.
-func (inv *Inventory) Check(ctx context.Context, providerMarker string) []Finding {
-	return inv.check(ctx, defaultClient, providerMarker)
+// check (KindUnknownZone) is limited to nameservers matching provider (e.g.
+// AWSNameServers), since the inventory only knows that provider's zones.
+func (inv *Inventory) Check(ctx context.Context, provider *regexp.Regexp) []Finding {
+	return inv.check(ctx, defaultClient, provider)
 }
 
-func (inv *Inventory) check(ctx context.Context, r resolver, providerMarker string) []Finding {
+func (inv *Inventory) check(ctx context.Context, r resolver, provider *regexp.Regexp) []Finding {
 	if len(inv.zones) == 0 && len(inv.delegations) == 0 {
 		return nil
 	}
@@ -186,11 +202,16 @@ func (inv *Inventory) check(ctx context.Context, r resolver, providerMarker stri
 		var kind Kind
 		switch res.st {
 		case served:
-			if _, owned := inv.zones[t.zone][t.nameServer]; owned || !strings.Contains(t.nameServer, providerMarker) {
+			if _, owned := inv.zones[t.zone][t.nameServer]; owned || !provider.MatchString(t.nameServer) {
 				continue
 			}
 			kind, res.reason = KindUnknownZone, ""
-		case notServed, hostClaimable:
+		case notServed:
+			kind = KindLame
+			if AWSNameServers.MatchString(t.nameServer) || AzureNameServers.MatchString(t.nameServer) {
+				kind = KindDangling
+			}
+		case hostClaimable:
 			kind = KindDangling
 		case hostMissing:
 			kind = KindMisconfigured
@@ -215,6 +236,12 @@ func (inv *Inventory) check(ctx context.Context, r resolver, providerMarker stri
 		}
 		findings = append(findings, f)
 	}
+	// Rare and the most urgent: worth the extra queries to make them actionable.
+	parallel(len(findings), func(i int) {
+		if findings[i].Kind == KindUnknownZone {
+			findings[i].Evidence = r.evidence(ctx, findings[i].NameServers[0], findings[i].Name)
+		}
+	})
 	slices.SortFunc(findings, func(a, b Finding) int {
 		return cmp.Or(cmp.Compare(a.Kind, b.Kind), strings.Compare(a.Name, b.Name))
 	})

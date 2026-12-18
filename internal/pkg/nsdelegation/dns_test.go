@@ -79,6 +79,8 @@ func (s *fakeServer) respond(req []byte, tcp bool) []byte {
 	name := normalize(question.Name.String())
 	if fill, ok := s.answers[name+" "+question.Type.String()]; ok {
 		fill(&m)
+	} else if fill, ok := s.answers["*."+parentOf(name)+" "+question.Type.String()]; ok {
+		fill(&m) // wildcard entry
 	} else {
 		m.RCode = dnsmessage.RCodeRefused
 	}
@@ -113,10 +115,24 @@ func nsRecords(zone string, hosts ...string) []dnsmessage.Resource {
 }
 
 func aRecord(name string) func(m *dnsmessage.Message) {
+	return aRecordIP(name, [4]byte{127, 0, 0, 1})
+}
+
+func aRecordIP(name string, ip [4]byte) func(m *dnsmessage.Message) {
 	return func(m *dnsmessage.Message) {
+		m.Authoritative = true
 		m.Answers = []dnsmessage.Resource{{
 			Header: dnsmessage.ResourceHeader{Name: rrName(name), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET},
-			Body:   &dnsmessage.AResource{A: [4]byte{127, 0, 0, 1}},
+			Body:   &dnsmessage.AResource{A: ip},
+		}}
+	}
+}
+
+func ptrRecord(name, target string) func(m *dnsmessage.Message) {
+	return func(m *dnsmessage.Message) {
+		m.Answers = []dnsmessage.Resource{{
+			Header: dnsmessage.ResourceHeader{Name: rrName(name), Type: dnsmessage.TypePTR, Class: dnsmessage.ClassINET},
+			Body:   &dnsmessage.PTRResource{PTR: rrName(target)},
 		}}
 	}
 }
@@ -169,13 +185,27 @@ func TestProbe(t *testing.T) {
 
 func TestProbeNameServerHost(t *testing.T) {
 	nxdomain := func(m *dnsmessage.Message) { m.RCode = dnsmessage.RCodeNameError }
+	noData := func(m *dnsmessage.Message) { m.Authoritative = true }
 	s := startFakeServer(t, map[string]func(m *dnsmessage.Message){
-		"ns.good.test TypeA":         aRecord("ns.good.test"),
-		"ok.test TypeSOA":            soa("ok.test"),
+		"ns.good.test TypeA": aRecord("ns.good.test"),
+		"ok.test TypeSOA":    soa("ok.test"),
+		// The TLD's nameserver, asked directly whether a nameserver domain is delegated.
+		"test TypeNS":                func(m *dnsmessage.Message) { m.Answers = nsRecords("test", "ns.tld.test") },
+		"ns.tld.test TypeA":          aRecord("ns.tld.test"),
 		"ns9.owned.test TypeA":       nxdomain,
-		"owned.test TypeNS":          func(m *dnsmessage.Message) { m.Answers = nsRecords("owned.test", "ns1.owned.test") },
+		"owned.test TypeNS":          func(m *dnsmessage.Message) { m.Authorities = nsRecords("owned.test", "ns1.owned.test") },
 		"ns.unregistered.test TypeA": nxdomain,
 		"unregistered.test TypeNS":   nxdomain,
+		// The TLD knows the name but does not delegate it: not proof it is unregistered.
+		"ns.nodelegation.test TypeA": nxdomain,
+		"nodelegation.test TypeNS":   noData,
+		"ns.v6only.test TypeA":       noData,
+		"ns.v6only.test TypeAAAA": func(m *dnsmessage.Message) {
+			m.Answers = []dnsmessage.Resource{{
+				Header: dnsmessage.ResourceHeader{Name: rrName("ns.v6only.test"), Type: dnsmessage.TypeAAAA, Class: dnsmessage.ClassINET},
+				Body:   &dnsmessage.AAAAResource{AAAA: [16]byte{0x20, 0x01, 0x0d, 0xb8, 15: 1}},
+			}}
+		},
 		// ns.broken.test is not in the table: the resolver answers REFUSED.
 	})
 	c := newTestClient(s)
@@ -188,6 +218,8 @@ func TestProbeNameServerHost(t *testing.T) {
 		{"ns.good.test", served, ""},
 		{"ns9.owned.test", hostMissing, "nameserver hostname does not exist"},
 		{"ns.unregistered.test", hostClaimable, "nameserver domain unregistered.test is not registered"},
+		{"ns.nodelegation.test", unknown, "nameserver domain nodelegation.test exists but is not delegated"},
+		{"ns.v6only.test", unknown, "nameserver has only IPv6 addresses, not probed"},
 		{"ns.broken.test", unknown, ""},
 	}
 	for _, tt := range tests {
@@ -195,6 +227,31 @@ func TestProbeNameServerHost(t *testing.T) {
 			st, reason := c.probe(context.Background(), tt.nameServer, "ok.test")
 			if st != tt.wantStatus || (tt.wantReason != "" && reason != tt.wantReason) {
 				t.Errorf("probe(%s) = %v, %q; want %v, %q", tt.nameServer, st, reason, tt.wantStatus, tt.wantReason)
+			}
+		})
+	}
+}
+
+func TestEvidence(t *testing.T) {
+	s := startFakeServer(t, map[string]func(m *dnsmessage.Message){
+		// A catch-all zone on a host with reverse DNS (documentation IPs, RFC 5737).
+		"taken.test TypeA":                aRecordIP("taken.test", [4]byte{192, 0, 2, 10}),
+		"*.taken.test TypeA":              aRecordIP("any.taken.test", [4]byte{192, 0, 2, 10}),
+		"10.2.0.192.in-addr.arpa TypePTR": ptrRecord("10.2.0.192.in-addr.arpa", "vps1.hosting.test"),
+		"noptr.test TypeA":                aRecordIP("noptr.test", [4]byte{192, 0, 2, 20}),
+		"empty.test TypeA":                func(m *dnsmessage.Message) { m.Authoritative = true },
+	})
+	c := newTestClient(s)
+
+	tests := []struct{ zone, want string }{
+		{"taken.test", "apex A: 192.0.2.10 [vps1.hosting.test]; wildcard: yes -> 192.0.2.10"},
+		{"noptr.test", "apex A: 192.0.2.20 [no reverse DNS]; wildcard: no"},
+		{"empty.test", "apex A: none; wildcard: no"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.zone, func(t *testing.T) {
+			if got := c.evidence(context.Background(), "127.0.0.1", tt.zone); got != tt.want {
+				t.Errorf("evidence(%s) = %q, want %q", tt.zone, got, tt.want)
 			}
 		})
 	}

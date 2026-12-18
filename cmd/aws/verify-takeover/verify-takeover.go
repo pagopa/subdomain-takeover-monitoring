@@ -34,7 +34,6 @@ const (
 	S3_RESEARCH_PATTERN                = ".s3."
 	ELASTIC_BEANSTALK_RESEARCH_PATTERN = ".elasticbeanstalk."
 	AWS_ORG                            = "aws"
-	AWS_NS_MARKER                      = "awsdns-" // Route53 nameservers are ns-<n>.awsdns-<nn>.<tld>
 )
 
 var VULNERABLE_AWS_RESOURCES []string = []string{"S3", "Elasticbeanstalk"}
@@ -75,13 +74,9 @@ func HandleRequest(ctx context.Context, event events.SQSEvent) (result string, e
 		return "", fmt.Errorf("canary setup failed: %w", err)
 	}
 
-	var vulnerableItemsOrg []string
-	var nsFindings []nsdelegation.Finding
-	for _, record := range event.Records {
-		vulnerableItemsOrg, nsFindings, err = processMessage(ctx, record)
-		if err != nil {
-			return "", err
-		}
+	vulnerableItemsOrg, nsFindings, err := collectBatch(ctx, event.Records, processMessage)
+	if err != nil {
+		return "", err
 	}
 	slog.Info("Subdomain takeover monitoring tool has correctly verified all AWS accounts belonging to organization.")
 
@@ -123,7 +118,23 @@ func processMessage(ctx context.Context, record events.SQSMessage) ([]string, []
 		vulnerableItemsOrg = append(vulnerableItemsOrg, vulnerableItemAccount...)
 		slog.Info("Listing DNS Record for each account...", "Account: ", account.Name, "DNS Records: ", accountDNSRecord)
 	}
-	return vulnerableItemsOrg, nsInventory.Check(ctx, AWS_NS_MARKER), nil
+	return vulnerableItemsOrg, nsInventory.Check(ctx, nsdelegation.AWSNameServers), nil
+}
+
+// collectBatch processes every SQS record and accumulates the results instead
+// of retaining only the last message's findings.
+func collectBatch(ctx context.Context, records []events.SQSMessage, process func(context.Context, events.SQSMessage) ([]string, []nsdelegation.Finding, error)) ([]string, []nsdelegation.Finding, error) {
+	var items []string
+	var findings []nsdelegation.Finding
+	for _, record := range records {
+		recordItems, recordFindings, err := process(ctx, record)
+		if err != nil {
+			return nil, nil, err
+		}
+		items = append(items, recordItems...)
+		findings = append(findings, recordFindings...)
+	}
+	return items, findings, nil
 }
 
 func processAccount(account *types.Account, nsInventory *nsdelegation.Inventory) ([]string, map[string]*route53.ListResourceRecordSetsOutput, error) {
@@ -229,6 +240,13 @@ func listPotentialVulnerableDNSRecord(r53Client *route53.Client, DNSZonesPoiting
 	}
 	//Pagination
 	for _, hostedZone := range resultDNS {
+		if isPublicZone(hostedZone) {
+			zoneResp, err := r53Client.GetHostedZone(context.TODO(), &route53.GetHostedZoneInput{Id: hostedZone.Id})
+			if err != nil {
+				return nil, err
+			}
+			addZoneDelegationSet(hostedZone, zoneResp.DelegationSet, nsInventory)
+		}
 		pagination = true
 		nextMarker = nil
 		// The next page starts at NextRecordName/Type; NextRecordIdentifier is only
@@ -302,14 +320,34 @@ type nsRecordAdder interface {
 	AddNSRecord(zone, recordName string, nameServers []string)
 }
 
-// extractNSRecords adds the NS record sets of a public hosted zone to the
-// inventory: the apex set (the zone's own nameservers) and any delegation.
-func extractNSRecords(recordSetsOutput *route53.ListResourceRecordSetsOutput, hostedZone route53Types.HostedZone, nsInventory nsRecordAdder) {
-	if hostedZone.Config != nil && hostedZone.Config.PrivateZone {
+func isPublicZone(hostedZone route53Types.HostedZone) bool {
+	return hostedZone.Config == nil || !hostedZone.Config.PrivateZone
+}
+
+// addZoneDelegationSet records the nameservers Route53 actually assigned to a
+// hosted zone, rather than trusting the editable apex NS record set.
+func addZoneDelegationSet(hostedZone route53Types.HostedZone, delegationSet *route53Types.DelegationSet, nsInventory nsRecordAdder) {
+	if !isPublicZone(hostedZone) || hostedZone.Name == nil || delegationSet == nil {
 		return
 	}
+	if len(delegationSet.NameServers) > 0 {
+		nsInventory.AddNSRecord(*hostedZone.Name, *hostedZone.Name, delegationSet.NameServers)
+	}
+}
+
+// extractNSRecords adds the NS delegations (record name below the zone apex)
+// of a public hosted zone to the inventory. The apex NS record is ignored here;
+// zone ownership comes from GetHostedZone.DelegationSet instead.
+func extractNSRecords(recordSetsOutput *route53.ListResourceRecordSetsOutput, hostedZone route53Types.HostedZone, nsInventory nsRecordAdder) {
+	if !isPublicZone(hostedZone) || hostedZone.Name == nil {
+		return
+	}
+	zone := strings.TrimSuffix(*hostedZone.Name, ".")
 	for _, record := range recordSetsOutput.ResourceRecordSets {
-		if record.Type != route53Types.RRTypeNs {
+		if record.Type != route53Types.RRTypeNs || record.Name == nil {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSuffix(*record.Name, "."), zone) {
 			continue
 		}
 		var nameServers []string
@@ -352,10 +390,8 @@ func listEBSEnvironment(ebsClient ebsDescribeEnvironmentsAPI, AWSResources map[s
 			return err
 		}
 		environments = append(environments, tempEnv.Environments...)
-		if tempEnv.NextToken == nil {
-			pagination = false
-			nextMarker = tempEnv.NextToken
-		}
+		pagination = tempEnv.NextToken != nil
+		nextMarker = tempEnv.NextToken
 	}
 	for _, environment := range environments {
 		if environment.CNAME != nil && environment.Status != ebsTypes.EnvironmentStatusTerminated {

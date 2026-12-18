@@ -35,6 +35,10 @@ func (f *fakeResolver) probe(_ context.Context, nameServer, zone string) (status
 	return r.st, r.reason
 }
 
+func (f *fakeResolver) evidence(_ context.Context, nameServer, zone string) string {
+	return "evidence from " + nameServer + " for " + zone
+}
+
 func TestCheck(t *testing.T) {
 	inv := NewInventory()
 	// Mixed case and trailing dots, as the provider APIs return them.
@@ -43,6 +47,8 @@ func TestCheck(t *testing.T) {
 	inv.AddNSRecord("example.com", "ext.example.com", []string{"ns1.example.net", "ns2.example.net", "ns1.expired.example"})
 	inv.AddNSRecord("example.com", "typo.example.com", []string{"ns1-09.azure-dns.com", "ns2-09.azure-dns.com"})
 	inv.AddNSRecord("example.com", "flaky.example.com", []string{"ns1-05.azure-dns.com"})
+	// Served by a third-party server whose name merely contains the provider's domain.
+	inv.AddNSRecord("example.com", "self.example.com", []string{"ns1.azure-dns.example.net"})
 	inv.AddNSRecord("dev.example.com", "dev.example.com", []string{"ns1-07.azure-dns.com", "ns3-07.azure-dns.org"})
 	inv.AddNSRecord("typo.example.com", "typo.example.com", []string{"ns1-09.azure-dns.com", "ns2-09.azure-dns.net"})
 	inv.AddNSRecord("unused.example.org", "unused.example.org", []string{"ns1-09.azure-dns.com"})
@@ -64,15 +70,17 @@ func TestCheck(t *testing.T) {
 		},
 	}
 
-	got := inv.check(context.Background(), r, "azure-dns.")
+	got := inv.check(context.Background(), r, AzureNameServers)
 	want := []Finding{
-		{KindUnknownZone, "example.com", []string{"ns3-05.azure-dns.org", "ns4-05.azure-dns.info"}, []string{"", ""}},
-		{KindDangling, "dev.example.com", []string{"ns2-07.azure-dns.net"}, []string{"REFUSED"}},
-		// Nameservers are sorted by reason, then name; a claimable NS domain is dangling.
-		{KindDangling, "ext.example.com",
-			[]string{"ns2.example.net", "ns1.expired.example", "ns1.example.net"},
-			[]string{"REFUSED", "nameserver domain expired.example is not registered", "no response"}},
-		{KindMisconfigured, "typo.example.com", []string{"ns2-09.azure-dns.com"}, []string{"nameserver hostname does not exist"}},
+		// Only possible takeovers get evidence, read from their first nameserver.
+		{KindUnknownZone, "example.com", []string{"ns3-05.azure-dns.org", "ns4-05.azure-dns.info"}, []string{"", ""},
+			"evidence from ns3-05.azure-dns.org for example.com"},
+		{KindDangling, "dev.example.com", []string{"ns2-07.azure-dns.net"}, []string{"REFUSED"}, ""},
+		// A claimable NS domain is dangling; other servers not serving the zone are only lame.
+		{KindDangling, "ext.example.com", []string{"ns1.expired.example"}, []string{"nameserver domain expired.example is not registered"}, ""},
+		// Nameservers are sorted by reason, then name.
+		{KindLame, "ext.example.com", []string{"ns2.example.net", "ns1.example.net"}, []string{"REFUSED", "no response"}, ""},
+		{KindMisconfigured, "typo.example.com", []string{"ns2-09.azure-dns.com"}, []string{"nameserver hostname does not exist"}, ""},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("check() =\n%+v\nwant\n%+v", got, want)
@@ -85,6 +93,7 @@ func TestCheck(t *testing.T) {
 		"ns1-05.azure-dns.com flaky.example.com",
 		"ns1-07.azure-dns.com dev.example.com", // probed once: apex and in-zone delegation are deduplicated
 		"ns1-09.azure-dns.com typo.example.com",
+		"ns1.azure-dns.example.net self.example.com",
 		"ns1.example.net ext.example.com",
 		"ns1.expired.example ext.example.com",
 		"ns2-02.azure-dns.net example.com",
@@ -108,18 +117,18 @@ func TestFindingString(t *testing.T) {
 	}{
 		{
 			name:    "same reason on one line",
-			finding: Finding{KindDangling, "dev.example.com", []string{"ns-1.awsdns-01.com", "ns-2.awsdns-02.net"}, []string{"REFUSED", "REFUSED"}},
+			finding: Finding{KindDangling, "dev.example.com", []string{"ns-1.awsdns-01.com", "ns-2.awsdns-02.net"}, []string{"REFUSED", "REFUSED"}, ""},
 			want:    "dev.example.com -> ns-1.awsdns-01.com, ns-2.awsdns-02.net (REFUSED)",
 		},
 		{
 			name:    "different reasons",
-			finding: Finding{KindDangling, "x.example.com", []string{"a.example.com", "b.example.com", "c.example.com"}, []string{"REFUSED", "REFUSED", "no response"}},
+			finding: Finding{KindDangling, "x.example.com", []string{"a.example.com", "b.example.com", "c.example.com"}, []string{"REFUSED", "REFUSED", "no response"}, ""},
 			want:    "x.example.com -> a.example.com, b.example.com (REFUSED); c.example.com (no response)",
 		},
 		{
-			name:    "no reason",
-			finding: Finding{KindUnknownZone, "staging.example.com", []string{"ns1-01.azure-dns.com", "ns2-01.azure-dns.net"}, []string{"", ""}},
-			want:    "staging.example.com -> ns1-01.azure-dns.com, ns2-01.azure-dns.net",
+			name:    "no reason, with evidence",
+			finding: Finding{KindUnknownZone, "staging.example.com", []string{"ns1-01.azure-dns.com", "ns2-01.azure-dns.net"}, []string{"", ""}, "apex A: 192.0.2.10 [no reverse DNS]; wildcard: no"},
+			want:    "staging.example.com -> ns1-01.azure-dns.com, ns2-01.azure-dns.net | apex A: 192.0.2.10 [no reverse DNS]; wildcard: no",
 		},
 	}
 	for _, tt := range tests {
@@ -138,7 +147,7 @@ func TestCheckInterceptedDNS(t *testing.T) {
 		"a.root-servers.net ":                  {notServed, "answer not authoritative"},
 		"ns1-07.azure-dns.com dev.example.com": {notServed, "answer not authoritative"},
 	}}
-	if got := inv.check(context.Background(), r, "azure-dns."); len(got) != 0 {
+	if got := inv.check(context.Background(), r, AzureNameServers); len(got) != 0 {
 		t.Errorf("check() with failing control query = %+v, want none", got)
 	}
 	if len(r.probed) != 1 {
@@ -147,7 +156,7 @@ func TestCheckInterceptedDNS(t *testing.T) {
 }
 
 func TestCheckEmptyInventory(t *testing.T) {
-	if got := NewInventory().check(context.Background(), &fakeResolver{}, "awsdns-"); len(got) != 0 {
+	if got := NewInventory().check(context.Background(), &fakeResolver{}, AWSNameServers); len(got) != 0 {
 		t.Errorf("check() on empty inventory = %+v, want none", got)
 	}
 }

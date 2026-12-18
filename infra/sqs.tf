@@ -2,7 +2,7 @@
 resource "aws_sqs_queue" "account-ids" {
   name                       = "account-ids-${var.env}"
   visibility_timeout_seconds = 900 // must be >= the verify-takeover Lambda timeout
-  message_retention_seconds  = 300
+  message_retention_seconds  = 7200 // must exceed visibility_timeout_seconds * maxReceiveCount, or failed runs are never retried
   redrive_policy = jsonencode({
     deadLetterTargetArn = aws_sqs_queue.account_ids_deadletter_queue.arn
     maxReceiveCount     = 4

@@ -21,8 +21,7 @@ import (
 )
 
 const (
-	AZURE_ORG       = "azure"
-	AZURE_NS_MARKER = "azure-dns." // Azure DNS nameservers are ns<n>-<nn>.azure-dns.<tld>
+	AZURE_ORG = "azure"
 )
 
 type AFDProfile struct {
@@ -372,7 +371,7 @@ func HandleRequest(ctx context.Context, event interface{}) (result string, err e
 			}
 		}
 	}
-	nsFindings := nsInventory.Check(cntx, AZURE_NS_MARKER)
+	nsFindings := nsInventory.Check(cntx, nsdelegation.AzureNameServers)
 	slog.Info("Subdomain takeover monitoring tool has correctly verified all Azure accounts belonging to organization.")
 
 	// Separate the real findings from the canaries
