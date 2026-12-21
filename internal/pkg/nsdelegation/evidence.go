@@ -71,6 +71,12 @@ func (c *client) aRecords(ctx context.Context, server, name string) ([]string, e
 	if err != nil {
 		return nil, err
 	}
+	if resp.RCode != dnsmessage.RCodeSuccess && resp.RCode != dnsmessage.RCodeNameError {
+		return nil, fmt.Errorf("A query for %s answered %s", name, rcodeName(resp.RCode))
+	}
+	if !resp.Authoritative {
+		return nil, fmt.Errorf("A answer for %s is not authoritative", name)
+	}
 	var ips []string
 	for _, rr := range resp.Answers {
 		if a, ok := rr.Body.(*dnsmessage.AResource); ok {
