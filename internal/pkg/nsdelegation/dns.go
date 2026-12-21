@@ -129,6 +129,8 @@ func (c *client) probe(ctx context.Context, nameServer, zone string) (status, st
 			// Not found also covers "exists, but has no IPv4 address".
 			if _, err6 := c.resolver.LookupIP(ctx, "ip6", rooted(nameServer)); err6 == nil {
 				return unknown, "nameserver has only IPv6 addresses, not probed"
+			} else if !isNotFound(err6) {
+				return unknown, fmt.Sprintf("cannot resolve nameserver IPv6 address: %v", err6)
 			}
 			return c.missingHost(ctx, nameServer)
 		}
