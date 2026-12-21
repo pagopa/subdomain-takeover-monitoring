@@ -42,14 +42,25 @@ func (c *client) evidence(ctx context.Context, nameServer, zone string) string {
 		parts[0] = "apex A: " + strings.Join(described, ", ")
 	}
 
-	wildcard, err := c.aRecords(ctx, server, fmt.Sprintf("wildcard-check-%x.%s", rand.Uint64(), zone))
-	switch {
-	case err != nil:
+	wildcard, err := c.exchange(ctx, server, fmt.Sprintf("wildcard-check-%x.%s", rand.Uint64(), zone), dnsmessage.TypeA)
+	if err != nil || !wildcard.Authoritative ||
+		(wildcard.RCode != dnsmessage.RCodeSuccess && wildcard.RCode != dnsmessage.RCodeNameError) {
 		parts = append(parts, "wildcard: unknown")
-	case len(wildcard) > 0:
-		parts = append(parts, "wildcard: yes -> "+strings.Join(wildcard, ", "))
-	default:
-		parts = append(parts, "wildcard: no")
+	} else {
+		var targets []string
+		for _, rr := range wildcard.Answers {
+			switch body := rr.Body.(type) {
+			case *dnsmessage.AResource:
+				targets = append(targets, fmt.Sprintf("%d.%d.%d.%d", body.A[0], body.A[1], body.A[2], body.A[3]))
+			case *dnsmessage.CNAMEResource:
+				targets = append(targets, "CNAME "+normalize(body.CNAME.String()))
+			}
+		}
+		if len(targets) > 0 {
+			parts = append(parts, "wildcard: yes -> "+strings.Join(targets, ", "))
+		} else {
+			parts = append(parts, "wildcard: no")
+		}
 	}
 	return strings.Join(parts, "; ")
 }
