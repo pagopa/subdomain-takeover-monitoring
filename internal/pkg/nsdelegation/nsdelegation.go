@@ -21,6 +21,9 @@ const (
 	// look so, DNS traffic is intercepted (transparent proxy stripping the AA
 	// flag) and every nameserver would look lame.
 	controlNameServer = "a.root-servers.net"
+	// ownershipUnknownReason explains a KindUnknownZone finding on a zone whose
+	// assigned nameservers could not be read: it may be ours, not a takeover.
+	ownershipUnknownReason = "zone ownership could not be read"
 )
 
 // Nameserver hostnames of the cloud DNS services where anyone can create a zone
@@ -35,10 +38,27 @@ var (
 type Inventory struct {
 	zones       map[string]map[string]struct{} // zone name -> NS assigned to (any of) our zones with that name
 	delegations map[string][]string            // delegated name -> NS published by our parent zone
+	unverified  map[string]struct{}            // zone names whose assigned NS could not be read
 }
 
 func NewInventory() *Inventory {
-	return &Inventory{zones: map[string]map[string]struct{}{}, delegations: map[string][]string{}}
+	return &Inventory{
+		zones:       map[string]map[string]struct{}{},
+		delegations: map[string][]string{},
+		unverified:  map[string]struct{}{},
+	}
+}
+
+// MarkOwnershipUnknown records that the nameservers assigned to one of our
+// zones named zone could not be read. Its delegation is still checked; a
+// provider nameserver serving it is reported as KindUnknownZone with a reason
+// saying so, since it may be ours or a takeover.
+func (inv *Inventory) MarkOwnershipUnknown(zone string) {
+	zone = normalize(zone)
+	inv.unverified[zone] = struct{}{}
+	if inv.zones[zone] == nil {
+		inv.zones[zone] = map[string]struct{}{}
+	}
 }
 
 // AddNSRecord records an NS record set named recordName found in zone: at the
@@ -85,7 +105,7 @@ type Finding struct {
 	Kind        Kind
 	Name        string
 	NameServers []string
-	Reasons     []string // Reasons[i] explains NameServers[i]; empty for KindUnknownZone
+	Reasons     []string // Reasons[i] explains NameServers[i]; for KindUnknownZone empty unless zone ownership could not be read
 	Evidence    string   // KindUnknownZone only: what the zone serves and who owns those IPs
 }
 
@@ -206,6 +226,9 @@ func (inv *Inventory) check(ctx context.Context, r resolver, provider *regexp.Re
 				continue
 			}
 			kind, res.reason = KindUnknownZone, ""
+			if _, unverified := inv.unverified[t.zone]; unverified {
+				res.reason = ownershipUnknownReason
+			}
 		case notServed:
 			kind = KindLame
 			if AWSNameServers.MatchString(t.nameServer) || AzureNameServers.MatchString(t.nameServer) {

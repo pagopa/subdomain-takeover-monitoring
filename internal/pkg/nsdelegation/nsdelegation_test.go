@@ -160,3 +160,51 @@ func TestCheckEmptyInventory(t *testing.T) {
 		t.Errorf("check() on empty inventory = %+v, want none", got)
 	}
 }
+
+func TestCheckOwnershipUnknown(t *testing.T) {
+	// The parent of example.com delegates it to two Azure nameservers; the
+	// inventory knows the zone exists but cannot tell which nameservers it uses.
+	parents := map[string][]string{"example.com": {"ns1-05.azure-dns.com", "ns2-05.azure-dns.net"}}
+	tests := []struct {
+		name    string
+		unknown bool
+		results map[string]probeResult
+		want    []Finding
+	}{
+		{
+			name: "known zone with foreign nameservers is a possible takeover",
+			want: []Finding{{KindUnknownZone, "example.com", []string{"ns1-05.azure-dns.com", "ns2-05.azure-dns.net"}, []string{"", ""},
+				"evidence from ns1-05.azure-dns.com for example.com"}},
+		},
+		{
+			name:    "ownership unknown: reported with a reason",
+			unknown: true,
+			want: []Finding{{KindUnknownZone, "example.com", []string{"ns1-05.azure-dns.com", "ns2-05.azure-dns.net"},
+				[]string{ownershipUnknownReason, ownershipUnknownReason}, "evidence from ns1-05.azure-dns.com for example.com"}},
+		},
+		{
+			name:    "ownership unknown: dangling nameservers still reported",
+			unknown: true,
+			results: map[string]probeResult{"ns2-05.azure-dns.net example.com": {notServed, "REFUSED"}},
+			want: []Finding{
+				{KindUnknownZone, "example.com", []string{"ns1-05.azure-dns.com"}, []string{ownershipUnknownReason},
+					"evidence from ns1-05.azure-dns.com for example.com"},
+				{KindDangling, "example.com", []string{"ns2-05.azure-dns.net"}, []string{"REFUSED"}, ""},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			inv := NewInventory()
+			if tt.unknown {
+				inv.MarkOwnershipUnknown("Example.com.")
+			} else {
+				inv.AddNSRecord("example.com", "example.com", []string{"ns1-01.azure-dns.com"})
+			}
+			r := &fakeResolver{parents: parents, results: tt.results}
+			if got := inv.check(context.Background(), r, AzureNameServers); !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("check() =\n%+v\nwant\n%+v", got, tt.want)
+			}
+		})
+	}
+}
