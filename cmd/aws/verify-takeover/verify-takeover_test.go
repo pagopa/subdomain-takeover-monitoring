@@ -325,11 +325,16 @@ type recordedNS struct {
 
 type fakeNSInventory struct {
 	records []recordedNS
+	apex    []recordedNS
 	unknown []string
 }
 
 func (f *fakeNSInventory) AddNSRecord(zone, recordName string, nameServers []string) {
 	f.records = append(f.records, recordedNS{zone, recordName, nameServers})
+}
+
+func (f *fakeNSInventory) AddApexNSRecord(zone string, nameServers []string) {
+	f.apex = append(f.apex, recordedNS{zone, zone, nameServers})
 }
 
 func (f *fakeNSInventory) MarkOwnershipUnknown(zone string) {
@@ -353,24 +358,34 @@ func TestExtractNSRecords(t *testing.T) {
 			}},
 		},
 	}
-	publicZone := route53Types.HostedZone{Name: aws.String("example.com.")}
-	privateZone := route53Types.HostedZone{Name: aws.String("example.com."), Config: &route53Types.HostedZoneConfig{PrivateZone: true}}
-
-	got := &fakeNSInventory{}
-	extractNSRecords(records, publicZone, got)
-	want := []recordedNS{
-		{"example.com.", "dev.example.com.", []string{"ns-3.awsdns-03.org."}},
+	tests := []struct {
+		name            string
+		zone            route53Types.HostedZone
+		wantDelegations []recordedNS
+		wantApex        []recordedNS
+	}{
+		{
+			name:            "public zone: delegations, apex set only as probe targets",
+			zone:            route53Types.HostedZone{Name: aws.String("example.com.")},
+			wantDelegations: []recordedNS{{"example.com.", "dev.example.com.", []string{"ns-3.awsdns-03.org."}}},
+			wantApex:        []recordedNS{{"example.com.", "example.com.", []string{"ns-1.awsdns-01.com.", "ns-2.awsdns-02.net."}}},
+		},
+		{
+			name: "private zone: nothing",
+			zone: route53Types.HostedZone{Name: aws.String("example.com."), Config: &route53Types.HostedZoneConfig{PrivateZone: true}},
+		},
 	}
-	gotJSON, _ := json.Marshal(got.records)
-	wantJSON, _ := json.Marshal(want)
-	if string(gotJSON) != string(wantJSON) {
-		t.Errorf("public zone: extractNSRecords() = %s, want %s", gotJSON, wantJSON)
-	}
-
-	got = &fakeNSInventory{}
-	extractNSRecords(records, privateZone, got)
-	if len(got.records) != 0 {
-		t.Errorf("private zone: extractNSRecords() = %v, want no records", got.records)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := &fakeNSInventory{}
+			extractNSRecords(records, tt.zone, got)
+			if !reflect.DeepEqual(got.records, tt.wantDelegations) {
+				t.Errorf("delegations = %+v, want %+v", got.records, tt.wantDelegations)
+			}
+			if !reflect.DeepEqual(got.apex, tt.wantApex) {
+				t.Errorf("apex NS = %+v, want %+v", got.apex, tt.wantApex)
+			}
+		})
 	}
 }
 

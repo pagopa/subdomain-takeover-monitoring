@@ -209,7 +209,11 @@ func TestProbeNameServerHost(t *testing.T) {
 		"owned.test TypeNS":             func(m *dnsmessage.Message) { m.Authorities = nsRecords("owned.test", "ns1.owned.test") },
 		"ns.unregistered.test TypeA":    nxdomain,
 		"ns.unregistered.test TypeAAAA": nxdomain,
-		"unregistered.test TypeNS":      nxdomain,
+		"unregistered.test TypeNS":      func(m *dnsmessage.Message) { m.Authoritative, m.RCode = true, dnsmessage.RCodeNameError },
+		// A non-authoritative NXDOMAIN from the TLD is not proof the domain is unregistered.
+		"ns.lamenx.test TypeA":    nxdomain,
+		"ns.lamenx.test TypeAAAA": nxdomain,
+		"lamenx.test TypeNS":      nxdomain,
 		// The TLD knows the name but does not delegate it: not proof it is unregistered.
 		"ns.nodelegation.test TypeA":    nxdomain,
 		"ns.nodelegation.test TypeAAAA": nxdomain,
@@ -235,7 +239,8 @@ func TestProbeNameServerHost(t *testing.T) {
 	}{
 		{"ns.good.test", served, ""},
 		{"ns9.owned.test", hostMissing, "nameserver hostname does not exist"},
-		{"ns.unregistered.test", hostClaimable, "nameserver domain unregistered.test is not registered"},
+		{"ns.unregistered.test", hostClaimable, "nameserver domain unregistered.test does not exist in DNS, it may be registrable: check its availability"},
+		{"ns.lamenx.test", unknown, "cannot read the delegation of nameserver domain lamenx.test"},
 		{"ns.nodelegation.test", unknown, "nameserver domain nodelegation.test exists but is not delegated"},
 		{"ns.v6only.test", unknown, "nameserver has only IPv6 addresses, not probed"},
 		{"ns.v6flaky.test", unknown, "cannot resolve nameserver IPv6 address"},
@@ -265,8 +270,14 @@ func TestEvidence(t *testing.T) {
 		// An authoritative server returns only the CNAME for an out-of-zone target.
 		"cname.test TypeA":   func(m *dnsmessage.Message) { m.Authoritative = true },
 		"*.cname.test TypeA": cnameRecord("any.cname.test", "phish.attacker.test"),
+		// A malicious target: newline and Slack markup must not reach the report.
+		"inject.test TypeA":   func(m *dnsmessage.Message) { m.Authoritative = true },
+		"*.inject.test TypeA": cnameRecord("any.inject.test", "Evil\n<!channel>*x*.attacker.test"),
 		// The wildcard query is REFUSED (not in the table): inconclusive, not "no".
 		"refused.test TypeA": func(m *dnsmessage.Message) { m.Authoritative = true },
+		// An AAAA-only wildcard: the A query for a random name is NOERROR without data.
+		"v6wild.test TypeA":   func(m *dnsmessage.Message) { m.Authoritative = true },
+		"*.v6wild.test TypeA": func(m *dnsmessage.Message) { m.Authoritative = true },
 		// unavailable.test is not in the table: the apex query is REFUSED.
 	})
 	c := newTestClient(s)
@@ -276,7 +287,9 @@ func TestEvidence(t *testing.T) {
 		{"noptr.test", "apex A: 192.0.2.20 [no reverse DNS]; wildcard: no"},
 		{"empty.test", "apex A: none; wildcard: no"},
 		{"cname.test", "apex A: none; wildcard: yes -> CNAME phish.attacker.test"},
+		{"inject.test", "apex A: none; wildcard: yes -> CNAME evil???channel??x?.attacker.test"},
 		{"refused.test", "apex A: none; wildcard: unknown"},
+		{"v6wild.test", "apex A: none; wildcard: yes (no A or CNAME records)"},
 		{"unavailable.test", "evidence unavailable"},
 	}
 	for _, tt := range tests {
@@ -320,26 +333,32 @@ func TestParentDelegation(t *testing.T) {
 		"x.mid.example.test TypeNS": func(m *dnsmessage.Message) {
 			m.Authorities = nsRecords("x.mid.example.test", "ns1.test")
 		},
-		"orphan.example.test TypeNS": func(m *dnsmessage.Message) { m.RCode = dnsmessage.RCodeNameError },
+		"orphan.example.test TypeNS": func(m *dnsmessage.Message) { m.Authoritative, m.RCode = true, dnsmessage.RCodeNameError },
 		"plain.example.test TypeNS":  func(m *dnsmessage.Message) { m.Authoritative = true }, // name exists, no NS
+		// Negative answers without AA are not proof the parent has no delegation.
+		"lamenx.example.test TypeNS":     func(m *dnsmessage.Message) { m.RCode = dnsmessage.RCodeNameError },
+		"lamenodata.example.test TypeNS": func(m *dnsmessage.Message) {},
 	})
 	c := newTestClient(s)
 
 	tests := []struct {
-		zone string
-		want []string
+		zone    string
+		want    []string
+		wantErr bool
 	}{
-		{"checkout.example.test", []string{"ns1-02.azure-dns.com", "ns2-02.azure-dns.net"}},
-		{"same.example.test", []string{"ns1.test"}},
-		{"x.mid.example.test", []string{"ns1.test"}}, // parent found two levels up
-		{"orphan.example.test", nil},
-		{"plain.example.test", nil},
+		{"checkout.example.test", []string{"ns1-02.azure-dns.com", "ns2-02.azure-dns.net"}, false},
+		{"same.example.test", []string{"ns1.test"}, false},
+		{"x.mid.example.test", []string{"ns1.test"}, false}, // parent found two levels up
+		{"orphan.example.test", nil, false},
+		{"plain.example.test", nil, false},
+		{"lamenx.example.test", nil, true},
+		{"lamenodata.example.test", nil, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.zone, func(t *testing.T) {
 			got, err := c.parentDelegation(context.Background(), tt.zone)
-			if err != nil {
-				t.Fatalf("parentDelegation(%s) error: %v", tt.zone, err)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("parentDelegation(%s) error = %v, want error %v", tt.zone, err, tt.wantErr)
 			}
 			if !slices.Equal(got, tt.want) {
 				t.Errorf("parentDelegation(%s) = %q, want %q", tt.zone, got, tt.want)

@@ -53,13 +53,18 @@ func (c *client) evidence(ctx context.Context, nameServer, zone string) string {
 			case *dnsmessage.AResource:
 				targets = append(targets, fmt.Sprintf("%d.%d.%d.%d", body.A[0], body.A[1], body.A[2], body.A[3]))
 			case *dnsmessage.CNAMEResource:
-				targets = append(targets, "CNAME "+normalize(body.CNAME.String()))
+				targets = append(targets, "CNAME "+safeHostname(body.CNAME))
 			}
 		}
-		if len(targets) > 0 {
+		switch {
+		case len(targets) > 0:
 			parts = append(parts, "wildcard: yes -> "+strings.Join(targets, ", "))
-		} else {
+		case wildcard.RCode == dnsmessage.RCodeNameError:
 			parts = append(parts, "wildcard: no")
+		default:
+			// NOERROR without data: the random name exists, so a wildcard serves
+			// other record types (e.g. AAAA only).
+			parts = append(parts, "wildcard: yes (no A or CNAME records)")
 		}
 	}
 	return strings.Join(parts, "; ")
@@ -84,6 +89,21 @@ func (c *client) aRecords(ctx context.Context, server, name string) ([]string, e
 		}
 	}
 	return ips, nil
+}
+
+// safeHostname renders a name answered by the probed nameserver, which may be
+// attacker-controlled, for the Slack report. DNS labels can hold any byte, so
+// every character that cannot appear in a hostname (newlines, Slack markup
+// such as "<!channel>") becomes '?'.
+func safeHostname(name dnsmessage.Name) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case 'a' <= r && r <= 'z', '0' <= r && r <= '9', r == '.', r == '-', r == '_':
+			return r
+		default:
+			return '?'
+		}
+	}, normalize(name.String()))
 }
 
 // reverseName returns the PTR names of ip, which usually name the hosting

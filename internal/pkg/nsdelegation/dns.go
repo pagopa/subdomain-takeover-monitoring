@@ -29,8 +29,8 @@ type client struct {
 var defaultClient = &client{resolver: net.DefaultResolver, port: "53"}
 
 // parentDelegation returns the NS set the parent zone publishes for zone. It
-// returns nil (and no error) when the parent does not delegate zone, i.e. the
-// zone is not reachable from the internet.
+// returns nil (and no error) when a parent server authoritatively says it does
+// not delegate zone, i.e. the zone is not reachable from the internet.
 func (c *client) parentDelegation(ctx context.Context, zone string) ([]string, error) {
 	ns, _, err := c.delegation(ctx, zone)
 	return ns, err
@@ -38,6 +38,8 @@ func (c *client) parentDelegation(ctx context.Context, zone string) ([]string, e
 
 // delegation is parentDelegation that also tells whether the parent answered
 // NXDOMAIN (the name does not exist) rather than NOERROR without a delegation.
+// Only a referral or an authoritative answer is trusted: any other response
+// moves on to the next parent server.
 func (c *client) delegation(ctx context.Context, zone string) (ns []string, nxdomain bool, err error) {
 	parentNS, err := c.parentServers(ctx, zone)
 	if err != nil {
@@ -59,15 +61,24 @@ func (c *client) delegation(ctx context.Context, zone string) (ns []string, nxdo
 			}
 			switch resp.RCode {
 			case dnsmessage.RCodeNameError:
-				return nil, true, nil
+				if resp.Authoritative {
+					return nil, true, nil
+				}
+				lastErr = fmt.Errorf("%s answered a non-authoritative NXDOMAIN", parent)
 			case dnsmessage.RCodeSuccess:
 				ns, fromChild := delegationNS(resp, zone)
-				if !fromChild {
+				switch {
+				case len(ns) > 0 && !fromChild:
 					return ns, false, nil
+				case len(ns) > 0:
+					// This parent server also hosts zone and answered with the child's
+					// apex NS, which can differ from the delegation: try the others.
+					childAnswer = ns
+				case resp.Authoritative:
+					return nil, false, nil
+				default:
+					lastErr = fmt.Errorf("%s answered without a delegation for %s and is not authoritative", parent, zone)
 				}
-				// This parent server also hosts zone and answered with the child's
-				// apex NS, which can differ from the delegation: try the others.
-				childAnswer = ns
 			default:
 				lastErr = fmt.Errorf("%s answered %s", parent, rcodeName(resp.RCode))
 			}
@@ -151,8 +162,10 @@ func (c *client) probe(ctx context.Context, nameServer, zone string) (status, st
 }
 
 // missingHost tells whether a nonexistent nameserver hostname can be claimed:
-// only if its registrable domain (e.g. "azure-dns.com") is not registered,
-// i.e. its TLD answers NXDOMAIN for it. Any other answer is not conclusive.
+// only if its registrable domain (e.g. "azure-dns.com") is absent from DNS,
+// i.e. its parent answers an authoritative NXDOMAIN for it. DNS alone cannot
+// prove the domain can be registered (held or reserved names are absent too),
+// so the reason asks to check its availability.
 func (c *client) missingHost(ctx context.Context, nameServer string) (status, string) {
 	domain, err := publicsuffix.EffectiveTLDPlusOne(nameServer)
 	if err != nil {
@@ -165,7 +178,7 @@ func (c *client) missingHost(ctx context.Context, nameServer string) (status, st
 	case len(ns) > 0:
 		return hostMissing, "nameserver hostname does not exist"
 	case nxdomain:
-		return hostClaimable, fmt.Sprintf("nameserver domain %s is not registered", domain)
+		return hostClaimable, fmt.Sprintf("nameserver domain %s does not exist in DNS, it may be registrable: check its availability", domain)
 	default:
 		return unknown, fmt.Sprintf("nameserver domain %s exists but is not delegated", domain)
 	}

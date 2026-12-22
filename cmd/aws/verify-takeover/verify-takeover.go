@@ -354,6 +354,7 @@ func extractCNAMERecords(recordSetsOutput *route53.ListResourceRecordSetsOutput,
 // records, defined here so it can be mocked in tests.
 type nsRecordAdder interface {
 	AddNSRecord(zone, recordName string, nameServers []string)
+	AddApexNSRecord(zone string, nameServers []string)
 }
 
 func isPublicZone(hostedZone route53Types.HostedZone) bool {
@@ -371,9 +372,10 @@ func addZoneDelegationSet(hostedZone route53Types.HostedZone, delegationSet *rou
 	}
 }
 
-// extractNSRecords adds the NS delegations (record name below the zone apex)
-// of a public hosted zone to the inventory. The apex NS record is ignored here;
-// zone ownership comes from GetHostedZone.DelegationSet instead.
+// extractNSRecords adds the NS record sets of a public hosted zone to the
+// inventory: delegations (record name below the zone apex), and the apex set as
+// servers to probe only. Zone ownership comes from GetHostedZone.DelegationSet,
+// since the apex record is editable.
 func extractNSRecords(recordSetsOutput *route53.ListResourceRecordSetsOutput, hostedZone route53Types.HostedZone, nsInventory nsRecordAdder) {
 	if !isPublicZone(hostedZone) || hostedZone.Name == nil {
 		return
@@ -383,12 +385,13 @@ func extractNSRecords(recordSetsOutput *route53.ListResourceRecordSetsOutput, ho
 		if record.Type != route53Types.RRTypeNs || record.Name == nil {
 			continue
 		}
-		if strings.EqualFold(strings.TrimSuffix(*record.Name, "."), zone) {
-			continue
-		}
 		var nameServers []string
 		for _, rr := range record.ResourceRecords {
 			nameServers = append(nameServers, *rr.Value)
+		}
+		if strings.EqualFold(strings.TrimSuffix(*record.Name, "."), zone) {
+			nsInventory.AddApexNSRecord(*hostedZone.Name, nameServers)
+			continue
 		}
 		nsInventory.AddNSRecord(*hostedZone.Name, *record.Name, nameServers)
 	}

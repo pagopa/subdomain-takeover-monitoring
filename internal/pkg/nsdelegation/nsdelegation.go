@@ -39,6 +39,7 @@ type Inventory struct {
 	zones       map[string]map[string]struct{} // zone name -> NS assigned to (any of) our zones with that name
 	delegations map[string][]string            // delegated name -> NS published by our parent zone
 	unverified  map[string]struct{}            // zone names whose assigned NS could not be read
+	published   map[string][]string            // zone name -> NS listed in the apex NS record of our zones
 }
 
 func NewInventory() *Inventory {
@@ -46,6 +47,18 @@ func NewInventory() *Inventory {
 		zones:       map[string]map[string]struct{}{},
 		delegations: map[string][]string{},
 		unverified:  map[string]struct{}{},
+		published:   map[string][]string{},
+	}
+}
+
+// AddApexNSRecord records the NS set published at the apex of one of our zones.
+// Unlike AddNSRecord it is not proof of ownership: the record is editable and
+// may list servers that do not host the zone. Resolvers can switch to this set
+// once they reach the zone, so it is probed like the parent's delegation.
+func (inv *Inventory) AddApexNSRecord(zone string, nameServers []string) {
+	zone = normalize(zone)
+	for _, ns := range nameServers {
+		inv.published[zone] = append(inv.published[zone], normalize(ns))
 	}
 }
 
@@ -106,7 +119,7 @@ type Finding struct {
 	Name        string
 	NameServers []string
 	Reasons     []string // Reasons[i] explains NameServers[i]; for KindUnknownZone empty unless zone ownership could not be read
-	Evidence    string   // KindUnknownZone only: what the zone serves and who owns those IPs
+	Evidence    string   // KindUnknownZone only: what the zone serves, read from each nameserver
 }
 
 // String renders the finding on one line, listing nameservers that share a
@@ -196,6 +209,10 @@ func (inv *Inventory) check(ctx context.Context, r resolver, provider *regexp.Re
 	}
 	for i, zone := range zones {
 		add(zone, apexNS[i])
+		// Only a zone reachable from the internet is resolved through its own NS set.
+		if len(apexNS[i]) > 0 {
+			add(zone, inv.published[zone])
+		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(inv.delegations)) {
 		add(name, inv.delegations[name])
@@ -262,13 +279,37 @@ func (inv *Inventory) check(ctx context.Context, r resolver, provider *regexp.Re
 	// Rare and the most urgent: worth the extra queries to make them actionable.
 	parallel(len(findings), func(i int) {
 		if findings[i].Kind == KindUnknownZone {
-			findings[i].Evidence = r.evidence(ctx, findings[i].NameServers[0], findings[i].Name)
+			findings[i].Evidence = collectEvidence(ctx, r, findings[i])
 		}
 	})
 	slices.SortFunc(findings, func(a, b Finding) int {
 		return cmp.Or(cmp.Compare(a.Kind, b.Kind), strings.Compare(a.Name, b.Name))
 	})
 	return findings
+}
+
+// collectEvidence reads the evidence from every nameserver of f, since each can
+// serve a different copy of the zone (ours on one, an attacker's on another).
+// Nameservers giving the same evidence are grouped; if they all agree it is
+// returned as is, otherwise each group is labelled with its nameservers.
+func collectEvidence(ctx context.Context, r resolver, f Finding) string {
+	var order []string
+	byEvidence := map[string][]string{}
+	for _, ns := range f.NameServers {
+		e := r.evidence(ctx, ns, f.Name)
+		if _, seen := byEvidence[e]; !seen {
+			order = append(order, e)
+		}
+		byEvidence[e] = append(byEvidence[e], ns)
+	}
+	if len(order) == 1 {
+		return order[0]
+	}
+	groups := make([]string, len(order))
+	for i, e := range order {
+		groups[i] = strings.Join(byEvidence[e], ", ") + ": " + e
+	}
+	return strings.Join(groups, " | ")
 }
 
 // parallel runs fn(0..n-1) with at most maxConcurrentQueries running at once.

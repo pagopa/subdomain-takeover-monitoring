@@ -40,12 +40,13 @@ This solution leverages cloud-native services to monitor DNS records across diff
 Both scans also look for NS delegations that can be (or already were) taken over. NS records are read from the zones already being scanned (no extra permissions). The check uses:
 
 - the delegations inside our zones;
-- the delegation the parent publishes for each zone apex, read from public DNS (the parent can be outside the cloud, e.g. the registrar).
+- the delegation the parent publishes for each zone apex, read from public DNS (the parent can be outside the cloud, e.g. the registrar);
+- on AWS, the nameservers listed in each zone's own apex `NS` record, if the zone is delegated: resolvers can switch to that set once they reach the zone. They are only probed; ownership comes from the nameservers Route53 assigned to the zone.
 
 Every nameserver of every delegation is then queried directly (non-recursive `SOA`). The Slack report groups the results per delegation (one line per domain), in sections ordered by urgency:
 
-- **Possible active takeover**: a nameserver of the scanned provider (`ns-<n>.awsdns-<nn>.<tld>` for AWS, `ns<n>-<nn>.azure-dns.<tld>` for Azure) answers for the zone, but it is not assigned to any zone of that name in the organization. The line includes what the zone serves, read from that nameserver: the apex `A` records with their reverse DNS names, and whether a random name resolves (wildcard).
-- **Dangling NS delegation**: an AWS or Azure nameserver does not give an authoritative `NOERROR` with the zone's `SOA` (`REFUSED`, `SERVFAIL`, `NXDOMAIN`, referral, no response), or the nameserver's domain is not registered (its TLD answers `NXDOMAIN`). Anyone can re-create the zone (or register the domain) and serve it.
+- **Possible active takeover**: a nameserver of the scanned provider (`ns-<n>.awsdns-<nn>.<tld>` for AWS, `ns<n>-<nn>.azure-dns.<tld>` for Azure) answers for the zone, but it is not assigned to any zone of that name in the organization. The line includes what the zone serves, read from each of those nameservers (grouped when they agree, labelled when they differ, since each can serve a different copy): the apex `A` records with their reverse DNS names, and whether a random name resolves (wildcard).
+- **Dangling NS delegation**: an AWS or Azure nameserver does not give an authoritative `NOERROR` with the zone's `SOA` (`REFUSED`, `SERVFAIL`, `NXDOMAIN`, referral, no response), or the nameserver's domain does not exist in DNS (its parent answers an authoritative `NXDOMAIN`). Anyone can re-create the zone and serve it; the domain may be registrable, but DNS alone cannot tell (held or reserved names are absent too), so check its availability.
 - **Lame NS delegation**: the same failure on any other nameserver. Whether the zone can be claimed depends on who runs that server.
 - **Misconfigured NS record**: the nameserver hostname does not exist, but its domain is owned (e.g. a typo under `azure-dns.com`). Broken, not claimable.
 
