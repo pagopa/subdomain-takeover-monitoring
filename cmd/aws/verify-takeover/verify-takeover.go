@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -34,7 +35,6 @@ const (
 	S3_RESEARCH_PATTERN                = ".s3."
 	ELASTIC_BEANSTALK_RESEARCH_PATTERN = ".elasticbeanstalk."
 	AWS_ORG                            = "aws"
-	AWS_NS_MARKER                      = "awsdns-" // Route53 nameservers are ns-<n>.awsdns-<nn>.<tld>
 )
 
 var VULNERABLE_AWS_RESOURCES []string = []string{"S3", "Elasticbeanstalk"}
@@ -75,13 +75,9 @@ func HandleRequest(ctx context.Context, event events.SQSEvent) (result string, e
 		return "", fmt.Errorf("canary setup failed: %w", err)
 	}
 
-	var vulnerableItemsOrg []string
-	var nsFindings []nsdelegation.Finding
-	for _, record := range event.Records {
-		vulnerableItemsOrg, nsFindings, err = processMessage(ctx, record)
-		if err != nil {
-			return "", err
-		}
+	vulnerableItemsOrg, nsFindings, err := collectBatch(ctx, event.Records, processMessage)
+	if err != nil {
+		return "", err
 	}
 	slog.Info("Subdomain takeover monitoring tool has correctly verified all AWS accounts belonging to organization.")
 
@@ -123,9 +119,28 @@ func processMessage(ctx context.Context, record events.SQSMessage) ([]string, []
 		vulnerableItemsOrg = append(vulnerableItemsOrg, vulnerableItemAccount...)
 		slog.Info("Listing DNS Record for each account...", "Account: ", account.Name, "DNS Records: ", accountDNSRecord)
 	}
-	return vulnerableItemsOrg, nsInventory.Check(ctx, AWS_NS_MARKER), nil
+	return vulnerableItemsOrg, nsInventory.Check(ctx, nsdelegation.AWSNameServers), nil
 }
 
+// collectBatch processes every SQS record and accumulates the results instead
+// of retaining only the last message's findings.
+func collectBatch(ctx context.Context, records []events.SQSMessage, process func(context.Context, events.SQSMessage) ([]string, []nsdelegation.Finding, error)) ([]string, []nsdelegation.Finding, error) {
+	var items []string
+	var findings []nsdelegation.Finding
+	for _, record := range records {
+		recordItems, recordFindings, err := process(ctx, record)
+		if err != nil {
+			return nil, nil, err
+		}
+		items = append(items, recordItems...)
+		findings = append(findings, recordFindings...)
+	}
+	return items, findings, nil
+}
+
+// processAccount scans one account for dangling CNAME records and adds its NS
+// records to nsInventory. When only some zone ownership lookups fail, it returns
+// the scan results together with an error wrapping errZoneOwnership.
 func processAccount(account *types.Account, nsInventory *nsdelegation.Inventory) ([]string, map[string]*route53.ListResourceRecordSetsOutput, error) {
 	//Create clients for r53, s3, ebs queries
 	r53Client, s3Client, ebsClient, err := createClients(account.Id)
@@ -138,9 +153,12 @@ func processAccount(account *types.Account, nsInventory *nsdelegation.Inventory)
 
 	//List potential vulnerable CNAME record belonging to the account read from the queue
 	accountDNSRecord, err := listPotentialVulnerableDNSRecord(r53Client, DNSZonesPoitingToAWSResource, nsInventory)
-	if err != nil {
+	if err != nil && !errors.Is(err, errZoneOwnership) {
 		return nil, nil, err
 	}
+	// A zone ownership error only affects the NS check: finish the CNAME scan
+	// and return it with the results.
+	ownershipErr := err
 	slog.Debug("Listed potential vulnerable CNAME record")
 
 	//List S3 buckets belonging to the assumed account
@@ -168,7 +186,7 @@ func processAccount(account *types.Account, nsInventory *nsdelegation.Inventory)
 		slog.Debug(string(jsonResult))
 	}
 
-	return vulnerableItems, accountDNSRecord, nil
+	return vulnerableItems, accountDNSRecord, ownershipErr
 }
 
 func createClients(accountID *string) (*route53.Client, *s3.Client, *elasticbeanstalk.Client, error) {
@@ -212,7 +230,31 @@ func createClients(accountID *string) (*route53.Client, *s3.Client, *elasticbean
 	return r53Client, s3Client, ebsClient, nil
 }
 
-func listPotentialVulnerableDNSRecord(r53Client *route53.Client, DNSZonesPoitingToAWSResource map[string]*ExtractedResult, nsInventory *nsdelegation.Inventory) (map[string]*route53.ListResourceRecordSetsOutput, error) {
+// errZoneOwnership marks errors reading the nameservers Route53 assigned to a
+// hosted zone. They only make the NS check incomplete: the zone's records are
+// still scanned.
+var errZoneOwnership = errors.New("cannot read hosted zone nameservers")
+
+// route53API is the subset of the Route53 client used to read hosted zones,
+// defined here so it can be mocked in tests.
+type route53API interface {
+	ListHostedZones(ctx context.Context, params *route53.ListHostedZonesInput, optFns ...func(*route53.Options)) (*route53.ListHostedZonesOutput, error)
+	GetHostedZone(ctx context.Context, params *route53.GetHostedZoneInput, optFns ...func(*route53.Options)) (*route53.GetHostedZoneOutput, error)
+	ListResourceRecordSets(ctx context.Context, params *route53.ListResourceRecordSetsInput, optFns ...func(*route53.Options)) (*route53.ListResourceRecordSetsOutput, error)
+}
+
+// zoneInventory is the subset of nsdelegation.Inventory filled while listing
+// hosted zones, defined here so it can be mocked in tests.
+type zoneInventory interface {
+	nsRecordAdder
+	MarkOwnershipUnknown(zone string)
+}
+
+// listPotentialVulnerableDNSRecord lists the record sets of every hosted zone,
+// collecting CNAME records into DNSZonesPoitingToAWSResource and NS records into
+// nsInventory. If the nameservers of some zones cannot be read, it still lists
+// every record and returns them with an error wrapping errZoneOwnership.
+func listPotentialVulnerableDNSRecord(r53Client route53API, DNSZonesPoitingToAWSResource map[string]*ExtractedResult, nsInventory zoneInventory) (map[string]*route53.ListResourceRecordSetsOutput, error) {
 	//Pagination ok
 	pagination := true
 	var nextMarker *string
@@ -228,7 +270,19 @@ func listPotentialVulnerableDNSRecord(r53Client *route53.Client, DNSZonesPoiting
 		resultDNS = append(resultDNS, tempRes.HostedZones...)
 	}
 	//Pagination
+	var ownershipErrs []error
 	for _, hostedZone := range resultDNS {
+		if isPublicZone(hostedZone) {
+			zoneResp, err := r53Client.GetHostedZone(context.TODO(), &route53.GetHostedZoneInput{Id: hostedZone.Id})
+			if err != nil {
+				if hostedZone.Name != nil {
+					nsInventory.MarkOwnershipUnknown(*hostedZone.Name)
+				}
+				ownershipErrs = append(ownershipErrs, fmt.Errorf("%w: zone %s: %w", errZoneOwnership, aws.ToString(hostedZone.Id), err))
+			} else {
+				addZoneDelegationSet(hostedZone, zoneResp.DelegationSet, nsInventory)
+			}
+		}
 		pagination = true
 		nextMarker = nil
 		// The next page starts at NextRecordName/Type; NextRecordIdentifier is only
@@ -256,7 +310,7 @@ func listPotentialVulnerableDNSRecord(r53Client *route53.Client, DNSZonesPoiting
 			extractNSRecords(recordSests, hostedZone, nsInventory)
 		}
 	}
-	return mapDNSZones, nil
+	return mapDNSZones, errors.Join(ownershipErrs...)
 }
 
 func checkPresenceAwsResource(record *route53Types.ResourceRecordSet, hostedZone route53Types.HostedZone, AWSResourceOutput map[string]*ExtractedResult) {
@@ -300,21 +354,44 @@ func extractCNAMERecords(recordSetsOutput *route53.ListResourceRecordSetsOutput,
 // records, defined here so it can be mocked in tests.
 type nsRecordAdder interface {
 	AddNSRecord(zone, recordName string, nameServers []string)
+	AddApexNSRecord(zone string, nameServers []string)
+}
+
+func isPublicZone(hostedZone route53Types.HostedZone) bool {
+	return hostedZone.Config == nil || !hostedZone.Config.PrivateZone
+}
+
+// addZoneDelegationSet records the nameservers Route53 actually assigned to a
+// hosted zone, rather than trusting the editable apex NS record set.
+func addZoneDelegationSet(hostedZone route53Types.HostedZone, delegationSet *route53Types.DelegationSet, nsInventory nsRecordAdder) {
+	if !isPublicZone(hostedZone) || hostedZone.Name == nil || delegationSet == nil {
+		return
+	}
+	if len(delegationSet.NameServers) > 0 {
+		nsInventory.AddNSRecord(*hostedZone.Name, *hostedZone.Name, delegationSet.NameServers)
+	}
 }
 
 // extractNSRecords adds the NS record sets of a public hosted zone to the
-// inventory: the apex set (the zone's own nameservers) and any delegation.
+// inventory: delegations (record name below the zone apex), and the apex set as
+// servers to probe only. Zone ownership comes from GetHostedZone.DelegationSet,
+// since the apex record is editable.
 func extractNSRecords(recordSetsOutput *route53.ListResourceRecordSetsOutput, hostedZone route53Types.HostedZone, nsInventory nsRecordAdder) {
-	if hostedZone.Config != nil && hostedZone.Config.PrivateZone {
+	if !isPublicZone(hostedZone) || hostedZone.Name == nil {
 		return
 	}
+	zone := strings.TrimSuffix(*hostedZone.Name, ".")
 	for _, record := range recordSetsOutput.ResourceRecordSets {
-		if record.Type != route53Types.RRTypeNs {
+		if record.Type != route53Types.RRTypeNs || record.Name == nil {
 			continue
 		}
 		var nameServers []string
 		for _, rr := range record.ResourceRecords {
 			nameServers = append(nameServers, *rr.Value)
+		}
+		if strings.EqualFold(strings.TrimSuffix(*record.Name, "."), zone) {
+			nsInventory.AddApexNSRecord(*hostedZone.Name, nameServers)
+			continue
 		}
 		nsInventory.AddNSRecord(*hostedZone.Name, *record.Name, nameServers)
 	}
@@ -352,10 +429,8 @@ func listEBSEnvironment(ebsClient ebsDescribeEnvironmentsAPI, AWSResources map[s
 			return err
 		}
 		environments = append(environments, tempEnv.Environments...)
-		if tempEnv.NextToken == nil {
-			pagination = false
-			nextMarker = tempEnv.NextToken
-		}
+		pagination = tempEnv.NextToken != nil
+		nextMarker = tempEnv.NextToken
 	}
 	for _, environment := range environments {
 		if environment.CNAME != nil && environment.Status != ebsTypes.EnvironmentStatusTerminated {

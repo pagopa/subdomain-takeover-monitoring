@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"slices"
+	"strings"
 	"testing"
 
 	"golang.org/x/net/dns/dnsmessage"
@@ -79,6 +80,8 @@ func (s *fakeServer) respond(req []byte, tcp bool) []byte {
 	name := normalize(question.Name.String())
 	if fill, ok := s.answers[name+" "+question.Type.String()]; ok {
 		fill(&m)
+	} else if fill, ok := s.answers["*."+parentOf(name)+" "+question.Type.String()]; ok {
+		fill(&m) // wildcard entry
 	} else {
 		m.RCode = dnsmessage.RCodeRefused
 	}
@@ -113,10 +116,34 @@ func nsRecords(zone string, hosts ...string) []dnsmessage.Resource {
 }
 
 func aRecord(name string) func(m *dnsmessage.Message) {
+	return aRecordIP(name, [4]byte{127, 0, 0, 1})
+}
+
+func aRecordIP(name string, ip [4]byte) func(m *dnsmessage.Message) {
 	return func(m *dnsmessage.Message) {
+		m.Authoritative = true
 		m.Answers = []dnsmessage.Resource{{
 			Header: dnsmessage.ResourceHeader{Name: rrName(name), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET},
-			Body:   &dnsmessage.AResource{A: [4]byte{127, 0, 0, 1}},
+			Body:   &dnsmessage.AResource{A: ip},
+		}}
+	}
+}
+
+func cnameRecord(name, target string) func(m *dnsmessage.Message) {
+	return func(m *dnsmessage.Message) {
+		m.Authoritative = true
+		m.Answers = []dnsmessage.Resource{{
+			Header: dnsmessage.ResourceHeader{Name: rrName(name), Type: dnsmessage.TypeCNAME, Class: dnsmessage.ClassINET},
+			Body:   &dnsmessage.CNAMEResource{CNAME: rrName(target)},
+		}}
+	}
+}
+
+func ptrRecord(name, target string) func(m *dnsmessage.Message) {
+	return func(m *dnsmessage.Message) {
+		m.Answers = []dnsmessage.Resource{{
+			Header: dnsmessage.ResourceHeader{Name: rrName(name), Type: dnsmessage.TypePTR, Class: dnsmessage.ClassINET},
+			Body:   &dnsmessage.PTRResource{PTR: rrName(target)},
 		}}
 	}
 }
@@ -169,13 +196,38 @@ func TestProbe(t *testing.T) {
 
 func TestProbeNameServerHost(t *testing.T) {
 	nxdomain := func(m *dnsmessage.Message) { m.RCode = dnsmessage.RCodeNameError }
+	noData := func(m *dnsmessage.Message) { m.Authoritative = true }
+	servfail := func(m *dnsmessage.Message) { m.RCode = dnsmessage.RCodeServerFailure }
 	s := startFakeServer(t, map[string]func(m *dnsmessage.Message){
-		"ns.good.test TypeA":         aRecord("ns.good.test"),
-		"ok.test TypeSOA":            soa("ok.test"),
-		"ns9.owned.test TypeA":       nxdomain,
-		"owned.test TypeNS":          func(m *dnsmessage.Message) { m.Answers = nsRecords("owned.test", "ns1.owned.test") },
-		"ns.unregistered.test TypeA": nxdomain,
-		"unregistered.test TypeNS":   nxdomain,
+		"ns.good.test TypeA": aRecord("ns.good.test"),
+		"ok.test TypeSOA":    soa("ok.test"),
+		// The TLD's nameserver, asked directly whether a nameserver domain is delegated.
+		"test TypeNS":                   func(m *dnsmessage.Message) { m.Answers = nsRecords("test", "ns.tld.test") },
+		"ns.tld.test TypeA":             aRecord("ns.tld.test"),
+		"ns9.owned.test TypeA":          nxdomain,
+		"ns9.owned.test TypeAAAA":       nxdomain,
+		"owned.test TypeNS":             func(m *dnsmessage.Message) { m.Authorities = nsRecords("owned.test", "ns1.owned.test") },
+		"ns.unregistered.test TypeA":    nxdomain,
+		"ns.unregistered.test TypeAAAA": nxdomain,
+		"unregistered.test TypeNS":      func(m *dnsmessage.Message) { m.Authoritative, m.RCode = true, dnsmessage.RCodeNameError },
+		// A non-authoritative NXDOMAIN from the TLD is not proof the domain is unregistered.
+		"ns.lamenx.test TypeA":    nxdomain,
+		"ns.lamenx.test TypeAAAA": nxdomain,
+		"lamenx.test TypeNS":      nxdomain,
+		// The TLD knows the name but does not delegate it: not proof it is unregistered.
+		"ns.nodelegation.test TypeA":    nxdomain,
+		"ns.nodelegation.test TypeAAAA": nxdomain,
+		"nodelegation.test TypeNS":      noData,
+		"ns.v6only.test TypeA":          noData,
+		"ns.v6only.test TypeAAAA": func(m *dnsmessage.Message) {
+			m.Answers = []dnsmessage.Resource{{
+				Header: dnsmessage.ResourceHeader{Name: rrName("ns.v6only.test"), Type: dnsmessage.TypeAAAA, Class: dnsmessage.ClassINET},
+				Body:   &dnsmessage.AAAAResource{AAAA: [16]byte{0x20, 0x01, 0x0d, 0xb8, 15: 1}},
+			}}
+		},
+		// No IPv4 address and a failing IPv6 lookup: not proof the host is missing.
+		"ns.v6flaky.test TypeA":    noData,
+		"ns.v6flaky.test TypeAAAA": servfail,
 		// ns.broken.test is not in the table: the resolver answers REFUSED.
 	})
 	c := newTestClient(s)
@@ -187,14 +239,63 @@ func TestProbeNameServerHost(t *testing.T) {
 	}{
 		{"ns.good.test", served, ""},
 		{"ns9.owned.test", hostMissing, "nameserver hostname does not exist"},
-		{"ns.unregistered.test", hostClaimable, "nameserver domain unregistered.test is not registered"},
+		{"ns.unregistered.test", hostClaimable, "nameserver domain unregistered.test does not exist in DNS, it may be registrable: check its availability"},
+		{"ns.lamenx.test", unknown, "cannot read the delegation of nameserver domain lamenx.test"},
+		{"ns.nodelegation.test", unknown, "nameserver domain nodelegation.test exists but is not delegated"},
+		{"ns.v6only.test", unknown, "nameserver has only IPv6 addresses, not probed"},
+		{"ns.v6flaky.test", unknown, "cannot resolve nameserver IPv6 address"},
 		{"ns.broken.test", unknown, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.nameServer, func(t *testing.T) {
 			st, reason := c.probe(context.Background(), tt.nameServer, "ok.test")
-			if st != tt.wantStatus || (tt.wantReason != "" && reason != tt.wantReason) {
+			if st != tt.wantStatus || !strings.HasPrefix(reason, tt.wantReason) {
 				t.Errorf("probe(%s) = %v, %q; want %v, %q", tt.nameServer, st, reason, tt.wantStatus, tt.wantReason)
+			}
+		})
+	}
+}
+
+func TestEvidence(t *testing.T) {
+	noWildcard := func(m *dnsmessage.Message) { m.Authoritative, m.RCode = true, dnsmessage.RCodeNameError }
+	s := startFakeServer(t, map[string]func(m *dnsmessage.Message){
+		// A catch-all zone on a host with reverse DNS (documentation IPs, RFC 5737).
+		"taken.test TypeA":                aRecordIP("taken.test", [4]byte{192, 0, 2, 10}),
+		"*.taken.test TypeA":              aRecordIP("any.taken.test", [4]byte{192, 0, 2, 10}),
+		"10.2.0.192.in-addr.arpa TypePTR": ptrRecord("10.2.0.192.in-addr.arpa", "vps1.hosting.test"),
+		"noptr.test TypeA":                aRecordIP("noptr.test", [4]byte{192, 0, 2, 20}),
+		"*.noptr.test TypeA":              noWildcard,
+		"empty.test TypeA":                func(m *dnsmessage.Message) { m.Authoritative = true },
+		"*.empty.test TypeA":              noWildcard,
+		// An authoritative server returns only the CNAME for an out-of-zone target.
+		"cname.test TypeA":   func(m *dnsmessage.Message) { m.Authoritative = true },
+		"*.cname.test TypeA": cnameRecord("any.cname.test", "phish.attacker.test"),
+		// A malicious target: newline and Slack markup must not reach the report.
+		"inject.test TypeA":   func(m *dnsmessage.Message) { m.Authoritative = true },
+		"*.inject.test TypeA": cnameRecord("any.inject.test", "Evil\n<!channel>*x*.attacker.test"),
+		// The wildcard query is REFUSED (not in the table): inconclusive, not "no".
+		"refused.test TypeA": func(m *dnsmessage.Message) { m.Authoritative = true },
+		// An AAAA-only wildcard: the A query for a random name is NOERROR without data.
+		"v6wild.test TypeA":   func(m *dnsmessage.Message) { m.Authoritative = true },
+		"*.v6wild.test TypeA": func(m *dnsmessage.Message) { m.Authoritative = true },
+		// unavailable.test is not in the table: the apex query is REFUSED.
+	})
+	c := newTestClient(s)
+
+	tests := []struct{ zone, want string }{
+		{"taken.test", "apex A: 192.0.2.10 [vps1.hosting.test]; wildcard: yes -> 192.0.2.10"},
+		{"noptr.test", "apex A: 192.0.2.20 [no reverse DNS]; wildcard: no"},
+		{"empty.test", "apex A: none; wildcard: no"},
+		{"cname.test", "apex A: none; wildcard: yes -> CNAME phish.attacker.test"},
+		{"inject.test", "apex A: none; wildcard: yes -> CNAME evil???channel??x?.attacker.test"},
+		{"refused.test", "apex A: none; wildcard: unknown"},
+		{"v6wild.test", "apex A: none; wildcard: yes (no A or CNAME records)"},
+		{"unavailable.test", "evidence unavailable"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.zone, func(t *testing.T) {
+			if got := c.evidence(context.Background(), "127.0.0.1", tt.zone); got != tt.want {
+				t.Errorf("evidence(%s) = %q, want %q", tt.zone, got, tt.want)
 			}
 		})
 	}
@@ -232,26 +333,32 @@ func TestParentDelegation(t *testing.T) {
 		"x.mid.example.test TypeNS": func(m *dnsmessage.Message) {
 			m.Authorities = nsRecords("x.mid.example.test", "ns1.test")
 		},
-		"orphan.example.test TypeNS": func(m *dnsmessage.Message) { m.RCode = dnsmessage.RCodeNameError },
+		"orphan.example.test TypeNS": func(m *dnsmessage.Message) { m.Authoritative, m.RCode = true, dnsmessage.RCodeNameError },
 		"plain.example.test TypeNS":  func(m *dnsmessage.Message) { m.Authoritative = true }, // name exists, no NS
+		// Negative answers without AA are not proof the parent has no delegation.
+		"lamenx.example.test TypeNS":     func(m *dnsmessage.Message) { m.RCode = dnsmessage.RCodeNameError },
+		"lamenodata.example.test TypeNS": func(m *dnsmessage.Message) {},
 	})
 	c := newTestClient(s)
 
 	tests := []struct {
-		zone string
-		want []string
+		zone    string
+		want    []string
+		wantErr bool
 	}{
-		{"checkout.example.test", []string{"ns1-02.azure-dns.com", "ns2-02.azure-dns.net"}},
-		{"same.example.test", []string{"ns1.test"}},
-		{"x.mid.example.test", []string{"ns1.test"}}, // parent found two levels up
-		{"orphan.example.test", nil},
-		{"plain.example.test", nil},
+		{"checkout.example.test", []string{"ns1-02.azure-dns.com", "ns2-02.azure-dns.net"}, false},
+		{"same.example.test", []string{"ns1.test"}, false},
+		{"x.mid.example.test", []string{"ns1.test"}, false}, // parent found two levels up
+		{"orphan.example.test", nil, false},
+		{"plain.example.test", nil, false},
+		{"lamenx.example.test", nil, true},
+		{"lamenodata.example.test", nil, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.zone, func(t *testing.T) {
 			got, err := c.parentDelegation(context.Background(), tt.zone)
-			if err != nil {
-				t.Fatalf("parentDelegation(%s) error: %v", tt.zone, err)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("parentDelegation(%s) error = %v, want error %v", tt.zone, err, tt.wantErr)
 			}
 			if !slices.Equal(got, tt.want) {
 				t.Errorf("parentDelegation(%s) = %q, want %q", tt.zone, got, tt.want)

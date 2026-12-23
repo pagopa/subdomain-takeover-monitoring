@@ -29,16 +29,26 @@ type client struct {
 var defaultClient = &client{resolver: net.DefaultResolver, port: "53"}
 
 // parentDelegation returns the NS set the parent zone publishes for zone. It
-// returns nil (and no error) when the parent does not delegate zone, i.e. the
-// zone is not reachable from the internet.
+// returns nil (and no error) when a parent server authoritatively says it does
+// not delegate zone, i.e. the zone is not reachable from the internet.
 func (c *client) parentDelegation(ctx context.Context, zone string) ([]string, error) {
+	ns, _, err := c.delegation(ctx, zone)
+	return ns, err
+}
+
+// delegation is parentDelegation that also tells whether the parent answered
+// NXDOMAIN (the name does not exist) rather than NOERROR without a delegation.
+// Only a referral or an authoritative answer is trusted: any other response
+// moves on to the next parent server.
+func (c *client) delegation(ctx context.Context, zone string) (ns []string, nxdomain bool, err error) {
 	parentNS, err := c.parentServers(ctx, zone)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
+	var childAnswer []string
 	lastErr := errors.New("no parent nameserver address")
-	for _, ns := range parentNS {
-		ips, err := c.resolver.LookupIP(ctx, "ip4", rooted(ns))
+	for _, parent := range parentNS {
+		ips, err := c.resolver.LookupIP(ctx, "ip4", rooted(parent))
 		if err != nil {
 			lastErr = err
 			continue
@@ -51,15 +61,33 @@ func (c *client) parentDelegation(ctx context.Context, zone string) ([]string, e
 			}
 			switch resp.RCode {
 			case dnsmessage.RCodeNameError:
-				return nil, nil
+				if resp.Authoritative {
+					return nil, true, nil
+				}
+				lastErr = fmt.Errorf("%s answered a non-authoritative NXDOMAIN", parent)
 			case dnsmessage.RCodeSuccess:
-				return delegationNS(resp, zone), nil
+				ns, fromChild := delegationNS(resp, zone)
+				switch {
+				case len(ns) > 0 && !fromChild:
+					return ns, false, nil
+				case len(ns) > 0:
+					// This parent server also hosts zone and answered with the child's
+					// apex NS, which can differ from the delegation: try the others.
+					childAnswer = ns
+				case resp.Authoritative:
+					return nil, false, nil
+				default:
+					lastErr = fmt.Errorf("%s answered without a delegation for %s and is not authoritative", parent, zone)
+				}
 			default:
-				lastErr = fmt.Errorf("%s answered %s", ns, rcodeName(resp.RCode))
+				lastErr = fmt.Errorf("%s answered %s", parent, rcodeName(resp.RCode))
 			}
 		}
 	}
-	return nil, fmt.Errorf("no parent nameserver of %s answered: %w", zone, lastErr)
+	if childAnswer != nil {
+		return childAnswer, false, nil
+	}
+	return nil, false, fmt.Errorf("no parent nameserver of %s answered: %w", zone, lastErr)
 }
 
 // parentServers walks up from the parent of zone until it finds a name that has
@@ -85,11 +113,10 @@ func (c *client) parentServers(ctx context.Context, zone string) ([]string, erro
 }
 
 // delegationNS extracts the NS set for zone from a parent's response. A parent
-// normally answers with a referral (NS in the authority section, no AA); it
-// answers in the answer section when it also hosts the child zone.
-func delegationNS(resp *dnsmessage.Message, zone string) []string {
-	var ns []string
-	for _, section := range [][]dnsmessage.Resource{resp.Answers, resp.Authorities} {
+// normally answers with a referral (NS in the authority section, no AA); an
+// authoritative answer section means it also hosts the child zone (fromChild).
+func delegationNS(resp *dnsmessage.Message, zone string) (ns []string, fromChild bool) {
+	for i, section := range [][]dnsmessage.Resource{resp.Answers, resp.Authorities} {
 		for _, rr := range section {
 			body, ok := rr.Body.(*dnsmessage.NSResource)
 			if ok && normalize(rr.Header.Name.String()) == zone {
@@ -97,10 +124,10 @@ func delegationNS(resp *dnsmessage.Message, zone string) []string {
 			}
 		}
 		if ns != nil {
-			return ns
+			return ns, i == 0 && resp.Authoritative
 		}
 	}
-	return nil
+	return nil, false
 }
 
 // probe asks nameServer for the SOA of zone. It returns served only for an
@@ -110,6 +137,12 @@ func (c *client) probe(ctx context.Context, nameServer, zone string) (status, st
 	ips, err := c.resolver.LookupIP(ctx, "ip4", rooted(nameServer))
 	if err != nil {
 		if isNotFound(err) {
+			// Not found also covers "exists, but has no IPv4 address".
+			if _, err6 := c.resolver.LookupIP(ctx, "ip6", rooted(nameServer)); err6 == nil {
+				return unknown, "nameserver has only IPv6 addresses, not probed"
+			} else if !isNotFound(err6) {
+				return unknown, fmt.Sprintf("cannot resolve nameserver IPv6 address: %v", err6)
+			}
 			return c.missingHost(ctx, nameServer)
 		}
 		// A resolver failure says nothing about the delegation.
@@ -129,20 +162,25 @@ func (c *client) probe(ctx context.Context, nameServer, zone string) (status, st
 }
 
 // missingHost tells whether a nonexistent nameserver hostname can be claimed:
-// only if its registrable domain (e.g. "azure-dns.com") is not registered.
+// only if its registrable domain (e.g. "azure-dns.com") is absent from DNS,
+// i.e. its parent answers an authoritative NXDOMAIN for it. DNS alone cannot
+// prove the domain can be registered (held or reserved names are absent too),
+// so the reason asks to check its availability.
 func (c *client) missingHost(ctx context.Context, nameServer string) (status, string) {
 	domain, err := publicsuffix.EffectiveTLDPlusOne(nameServer)
 	if err != nil {
 		return unknown, fmt.Sprintf("invalid nameserver hostname: %v", err)
 	}
-	_, err = c.resolver.LookupNS(ctx, rooted(domain))
+	ns, nxdomain, err := c.delegation(ctx, domain)
 	switch {
-	case err == nil:
+	case err != nil:
+		return unknown, fmt.Sprintf("cannot read the delegation of nameserver domain %s: %v", domain, err)
+	case len(ns) > 0:
 		return hostMissing, "nameserver hostname does not exist"
-	case isNotFound(err):
-		return hostClaimable, fmt.Sprintf("nameserver domain %s is not registered", domain)
+	case nxdomain:
+		return hostClaimable, fmt.Sprintf("nameserver domain %s does not exist in DNS, it may be registrable: check its availability", domain)
 	default:
-		return unknown, fmt.Sprintf("cannot resolve nameserver domain %s: %v", domain, err)
+		return unknown, fmt.Sprintf("nameserver domain %s exists but is not delegated", domain)
 	}
 }
 
